@@ -1,89 +1,64 @@
 # GEX Levels
 
-A live **dealer gamma exposure (GEX)** dashboard that runs on your own PC, using
-option-chain data from the Charles Schwab API (the same data thinkorswim uses).
+A local, read-only options dashboard for Schwab / thinkorswim data: dealer gamma exposure (GEX) levels on a live
+chart, a multi-symbol GEX scanner with a transparent ranking, an Opportunities scanner with backtested setups,
+portfolio risk and stress tests, and a track record that scores every signal against what actually happened.
 
-Every 30 seconds it pulls the option chain, computes GEX for the expirations you
-pick, and shows it in your browser at `http://127.0.0.1:8050`: candles with the
-top GEX levels, Call Wall, Put Wall, GEX Flip, PDH/PDL and expected-move bands,
-plus a net-GEX-by-strike panel lined up with the price axis.
+It runs on your own PC and shows itself in your browser at `http://127.0.0.1:8050`.
+**It never places orders**: order entry stays in thinkorswim.
 
-> **Not financial advice.** Every number here is an estimate for planning and
-> learning. The app is read-only: it never places, changes or cancels orders.
+> Not financial advice. GEX is an estimate built on assumptions about who holds which side of each option,
+> and every number here is a model output, not a prediction or a guarantee.
 
 ## Features
+- **Chart**: candles with the top GEX levels, call / put walls, gamma flip, expected-move bands, VWAP and indicators.
+- **Heatmap**: GEX by strike and expiration.
+- **Scanner** (up to 200 symbols, load from Excel / CSV): Net GEX in $ per 1% move and as a % of average daily
+  dollar volume, comparison with the symbol's own history, day-over-day change (price move vs everything else),
+  0-2 DTE gamma concentration, pin risk, confirmed regime-change alerts, and a Top 10 with a per-factor
+  breakdown of its ranking points (an unvalidated ranking, not a probability).
+- **Opportunities**: swing and day setups backtested on 5 years of daily bars, a specific contract, entry,
+  stop and targets, alerts.
+- **Trade view**: trade planner, spread builder, option chain, positions, flow, level log, edge, journal,
+  dealer greeks, IV skew, **portfolio risk** (beta-weighted greeks, stress grid, limits).
+- **Track record**: every signal recorded in market hours and scored afterwards, with 95% ranges.
+- **Daily option-chain snapshots**: your own options history, saved after each close.
+- **Runs reliably**: optional start with Windows, watchdog restarts, keep-awake in market hours, health
+  checks, log files and nightly backups.
 
-- **Chart:** 1m to monthly candles, pre/post market, VWAP, volume, EMAs,
-  Bollinger, Keltner, RSI, MACD, TTM-style squeeze, opening range
-- **GEX levels:** walls, flip, top levels, expected move (daily and weekly),
-  intraday GEX history, close estimate (pin and max pain), alerts
-- **Simple and Pro modes:** a rules-based game plan with star-rated key levels,
-  if/then scenarios and live setups
-- **Trade view:** trade planner, spread builder, option chain, 0DTE decay,
-  positions and greeks, option flow, level log, edge tracker, journal, dealer
-  greeks (charm, vanna, gamma roll-off), IV skew
-- **Scanners:** a watchlist GEX scanner and an Opportunities scanner (backtested
-  swing setups plus live day-trade setups)
-- **Futures levels:** SPX/SPY levels on /ES and NDX/QQQ levels on /NQ
-- **Export:** level scripts for thinkorswim (thinkScript) and TradingView (Pine)
-- **Phone access:** read-only, with an access code (home Wi-Fi or Tailscale)
+Full user guide: [README.txt](README.txt).
 
-## Quick start
+## Quick start (Windows)
+1. Install Python 3.11+ from python.org (tick "Add python.exe to PATH").
+2. Try it with sample data, no login: double-click `start-demo.bat`.
+3. Create a Schwab developer app (developer.schwab.com), callback URL `https://127.0.0.1:8182`.
+4. Copy `config.example.json` to `config.json` and put your app key and secret in it.
+5. Double-click `start.bat` and log in to Schwab once.
+6. Optional: `install-autostart.bat` to run it hidden at every Windows login.
 
-1. Install **Python 3.11+** (Windows: tick "Add python.exe to PATH").
-2. Download this repo (**Code > Download ZIP**) or clone it:
-   ```
-   git clone https://github.com/<your-username>/gex-levels.git
-   ```
-3. **Try the demo** (no Schwab account needed):
-   - Windows: double-click `start-demo.bat`
-   - macOS / Linux: `./start.sh --demo`
-4. **Go live:** create a Schwab developer app (callback URL
-   `https://127.0.0.1:8182`), copy `config.example.json` to `config.json`, paste
-   your App Key and Secret into it, then run `start.bat` (or `./start.sh`).
+## Keep your keys and data out of git
+`.gitignore` already excludes them. Never commit:
+- `config.json` (your Schwab app key and secret) and `schwab_token.json` (your login)
+- `history/`, `logs/`, `backups/`, `journal.json`, `watchlist*.csv` (your trading data)
 
-The full step-by-step setup and an explanation of every feature are in
-**[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**.
+## Tests
+Run against a mock Schwab client, no login or market data needed:
+```
+pip install -r requirements-dev.txt
+python tests/run_all.py --quick     # unit tests, seconds
+python tests/run_all.py             # everything incl. end-to-end, a few minutes
+```
 
-## Your data stays on your computer
-
-These files are created on your PC, give access to your account or hold your
-trading data, and are listed in `.gitignore` so they are never committed:
-
-| File / folder | What it holds |
+## Layout
+| Path | What |
 |---|---|
-| `config.json` | your Schwab App Key and Secret |
-| `schwab_token.json` | your Schwab login token |
-| `phone_access.json` | the phone access code |
-| `history/` | GEX history, flow, journal fills and notes, risk settings, edge stats |
-| `exports/` | saved level scripts |
-| `last_chain_*.json` | the last live option chain per symbol |
-| `*watchlist*.csv` | your thinkorswim watchlist exports |
-
-If you fork this project, never remove these lines from `.gitignore`. If a key
-or token ever gets pushed, reset the App Secret on developer.schwab.com and
-delete `schwab_token.json` right away.
-
-## Requirements
-
-- Python 3.11 or newer
-- A Schwab brokerage account and an approved Schwab developer app
-  (Market Data Production, plus Accounts and Trading Production for streaming,
-  positions, flow, journal and risk guard)
-- Python packages from `requirements.txt` (installed automatically by the
-  start scripts)
-
-## How GEX is calculated
-
-GEX per contract = open interest × 100 × gamma × price² × 1%, in $ millions.
-Calls count as positive and puts as negative (the standard assumption: dealers
-long calls, short puts). Gamma uses each contract's own implied volatility. The
-flip is where total GEX crosses zero as price is moved across ±6%. An optional
-"flow" dealer model estimates the real dealer book from recorded option flow.
+| `server.py` | web server, Schwab connection, all endpoints and background jobs |
+| `gex.py` | GEX math (exposure, walls, flip, profile, expected moves) |
+| `scanplus.py` | scanner analytics and ranking |
+| `opps.py` | Opportunities engine (setups, backtests, contracts, odds) |
+| `tracker.py`, `snapshots.py`, `portfolio.py`, `ops.py`, `supervisor.py` | track record, chain snapshots, portfolio risk, logs / backups / keep-awake, watchdog |
+| `static/` | the web page |
+| `tests/` | test suites and the mock Schwab client |
 
 ## License
-
-MIT, see [LICENSE](LICENSE). Charts are made with TradingView Lightweight
-Charts™ (Apache 2.0), see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-Not affiliated with Charles Schwab or TradingView.
+MIT, see [LICENSE](LICENSE). Third-party code and trademarks: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

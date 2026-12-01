@@ -4,5 +4,7 @@
   "callback_url": "https://127.0.0.1:8182",
   "streaming": true,
   "flow_expirations": 3,
-  "flow_strikes_each_side": 16
+  "flow_strikes_each_side": 16,
+  "keep_awake": true,
+  "backup_dir": ""
 }

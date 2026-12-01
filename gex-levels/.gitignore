@@ -1,0 +1,27 @@
+# --- secrets: never commit these ---
+config.json
+schwab_token.json
+*token*.json
+phone_access.json
+.env
+
+# --- your personal data (watchlists, history, journal, settings) ---
+history/
+logs/
+backups/
+exports/
+watchlist*.csv
+*.xlsx
+journal.json
+opp_settings.json
+last_chain_*.json
+stop.request
+*.tmp
+
+# --- Python / tools ---
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/

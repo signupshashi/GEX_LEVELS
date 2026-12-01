@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import threading
@@ -82,7 +83,7 @@ def make_client():
         sys.exit("schwab-py is not installed. Run:  pip install -r requirements.txt")
     if not CONFIG_PATH.exists():
         sys.exit("config.json not found. Copy config.example.json to config.json "
-                 "and put your Schwab app key and secret in it (see docs/USER_GUIDE.md).")
+                 "and put your Schwab app key and secret in it (see README).")
     cfg = json.loads(CONFIG_PATH.read_text())
     print("Connecting to Schwab... (a browser window opens if you need to log in)")
     return easy_client(
@@ -94,6 +95,7 @@ def make_client():
 
 
 _chain_cache: dict = {}
+API_HEALTH = {"ok": None, "err": None, "errAt": None}     # last successful Schwab call / last error (Health panel)
 
 
 def session_over_today() -> bool:
@@ -161,8 +163,30 @@ def fetch_chain(symbol: str, max_days: int, strike_count: int) -> dict:
     return data
 
 
+# Schwab allows about 120 market-data requests a minute. The scanner (big symbol lists) waits for room so
+# it never crowds out the chart / trade views, which always go straight through.
+SCAN_PER_MIN = 80
+_chain_calls: list[float] = []
+_chain_calls_lock = threading.Lock()
+_scan_ctx = threading.local()
+
+
+def _chain_rate_gate():
+    while True:
+        with _chain_calls_lock:
+            now = time.monotonic()        # not the wall clock: immune to clock changes
+            while _chain_calls and now - _chain_calls[0] > 60:
+                _chain_calls.pop(0)
+            if not getattr(_scan_ctx, "on", False) or len(_chain_calls) < SCAN_PER_MIN:
+                _chain_calls.append(now)
+                return
+            wait = 60 - (now - _chain_calls[0]) + 0.05
+        time.sleep(min(max(wait, 0.05), 2))
+
+
 def _fetch_chain(symbol: str, max_days: int, strike_count: int) -> dict:
     from schwab.client import Client
+    _chain_rate_gate()
     today = (datetime.now(cdl.ET) if cdl.ET else datetime.now()).date()
     r = client.get_option_chain(
         SYMBOL_MAP.get(symbol, symbol),
@@ -175,12 +199,14 @@ def _fetch_chain(symbol: str, max_days: int, strike_count: int) -> dict:
     )
     r.raise_for_status()
     data = r.json()
-    path = HERE / f"last_chain_{symbol}.json"
-    try:  # keep a recent raw chain (at most once a minute) to inspect if numbers look off
-        if not path.exists() or time.time() - path.stat().st_mtime > 60:
-            path.write_text(json.dumps(data))
-    except OSError:
-        pass
+    API_HEALTH["ok"] = time.time()
+    if not getattr(_scan_ctx, "on", False):     # charts only: the scanner / snapshots would leave hundreds of files
+        path = HERE / f"last_chain_{symbol}.json"
+        try:  # keep a recent raw chain (at most once a minute) to inspect if numbers look off
+            if not path.exists() or time.time() - path.stat().st_mtime > 60:
+                path.write_text(json.dumps(data))
+        except OSError:
+            pass
     return data
 
 
@@ -590,11 +616,11 @@ def todays_close():
 _vol_cache: dict = {}
 
 
-def get_vol_context(symbol: str) -> dict:
+def get_vol_context(symbol: str, max_age: int = 300) -> dict:
     """Events and expected moves from ~45 days of expirations, whatever GEX window
-    is selected (cached 5 minutes)."""
+    is selected (cached 5 minutes; the scanner accepts older)."""
     hit = _vol_cache.get(symbol)
-    if hit and time.time() - hit[0] < 300:
+    if hit and time.time() - hit[0] < max_age:
         return hit[1]
     chain = fetch_chain(symbol, TRADE_DAYS, strike_count_for(symbol))
     spot = float(chain.get("underlyingPrice") or (chain.get("underlying") or {}).get("last") or 0)
@@ -609,10 +635,10 @@ def get_events(symbol: str):
     return get_vol_context(symbol)["events"]
 
 
-def apply_vol_context(symbol: str, result: dict):
+def apply_vol_context(symbol: str, result: dict, max_age: int = 300):
     """Replace window-limited events / expected moves with the 45-day ones."""
     try:
-        ctx = get_vol_context(symbol)
+        ctx = get_vol_context(symbol, max_age)
         result["events"] = ctx["events"]
         if ctx["em"]:
             result["em"] = ctx["em"]
@@ -786,6 +812,7 @@ def api_login():
 
 def friendly_error(e: Exception) -> str:
     text = f"{type(e).__name__}: {e}"
+    API_HEALTH["err"], API_HEALTH["errAt"] = text[:200], time.time()
     if is_token_error(text):
         start_relogin("Schwab said: " + text[:120])
         if LOGIN["state"] == "failed":
@@ -922,21 +949,135 @@ def api_trade():
 _scan_cache: dict = {}
 
 
-def scan_one(symbol, max_days):
+SCAN_MAX = 200
+
+
+def scan_ttl(n):
+    """How long a scanned row is reused: longer for big lists, to stay well inside Schwab's request limits."""
+    return 60 if n <= 40 else 180 if n <= 100 else 300
+
+
+import scanplus as spx  # noqa: E402
+
+GEXHIST = spx.GexHistory(HIST_DIR / "gexhist")
+REGIME = spx.RegimeTracker(HIST_DIR / "regime_state.json")
+SCAN_CHAIN_DAYS = 35            # the scanner reads 35 days of expirations so 0-2 DTE concentration has context
+_fund_cache: dict = {}
+_fund_lock = threading.Lock()
+
+
+def fundamentals(symbols):
+    """Market cap / float / shares outstanding from Schwab (one request per 50 symbols, kept for the day)."""
+    day = et_now().date().isoformat()
+    path = HIST_DIR / "fundamentals.json"
+    with _fund_lock:
+        if not _fund_cache:
+            try:
+                _fund_cache.update(json.loads(path.read_text()))
+            except (OSError, ValueError):
+                pass
+        need = [x for x in symbols if x not in INDEX_LIKE and (_fund_cache.get(x) or {}).get("day") != day]
+    if DEMO:
+        for x in need:
+            rnd = random.Random(sum(map(ord, x)))
+            _fund_cache[x] = {"day": day, "f": {"marketCap": rnd.uniform(5e3, 3e6), "sharesOutstanding": None}}
+        need = []
+    for i in range(0, len(need), 50):
+        part = need[i:i + 50]
+        try:
+            from schwab.client import Client
+            _chain_rate_gate()
+            r = client.get_instruments(part, Client.Instrument.Projection.FUNDAMENTAL)
+            r.raise_for_status()
+            got = {}
+            for ins in (r.json() or {}).get("instruments") or []:
+                got[str(ins.get("symbol") or "").upper()] = ins.get("fundamental") or {}
+            with _fund_lock:
+                for x in part:
+                    _fund_cache[x] = {"day": day, "f": got.get(x)}
+        except Exception as e:  # noqa: BLE001 - market cap is secondary: shown as unavailable
+            print(f"[scan] fundamentals unavailable: {type(e).__name__}: {e}")
+            break
+    with _fund_lock:
+        try:
+            HIST_DIR.mkdir(exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_fund_cache))
+            tmp.replace(path)
+        except OSError:
+            pass
+        return {x: (_fund_cache.get(x) or {}).get("f") for x in symbols}
+
+
+INDEX_LIKE = spx.INDEX_SYMBOLS
+
+
+def scan_adv(symbol, today_iso):
+    """20-session average daily dollar volume. Uses the daily bars on disk if fetched in the last 3 days
+    (also used by Opportunities), otherwise fetches them once."""
+    if symbol in INDEX_LIKE:
+        return None, 0, "index: no share volume"
+    if DEMO:        # sample data: the demo bars re-scaled to the demo chain's price, liquid-ETF-like volume
+        b = demo_daily(symbol)
+        k = 627.52 / b[-1]["close"]
+        return spx.adv_dollar([{**x, "close": x["close"] * k, "volume": x["volume"] * 8} for x in b], "2026-11-25")
+    bars = None
+    hit = _daily_mem.get(symbol)
+    if hit is None:
+        try:
+            safe = "".join(ch if ch.isalnum() else "_" for ch in symbol)
+            hit = json.loads((DAILY_DIR / f"{safe}.json").read_text())
+        except (OSError, ValueError):
+            hit = None
+    if hit and hit.get("day") and (date.fromisoformat(today_iso) - date.fromisoformat(hit["day"])).days <= 3:
+        bars = hit["bars"]
+    if bars is None:
+        try:
+            bars = daily_bars(symbol)
+        except Exception as e:  # noqa: BLE001
+            return None, 0, "volume history unavailable (" + friendly_error(e)[:60] + ")"
+    return spx.adv_dollar(bars, today_iso)
+
+
+def last_5m_close(symbol):
+    """Close and time of the last COMPLETED 5-minute bar of the regular session."""
+    try:
+        if (symbol, "5m", False) not in _candle_cache:
+            _chain_rate_gate()
+        bars, _ = get_candles(symbol, "5m")
+    except Exception:  # noqa: BLE001
+        return None, None
+    now_ts = time.time()
+    done = [b for b in bars or [] if not b.get("ext") and b["time"] + 300 <= now_ts]
+    return (done[-1]["close"], done[-1]["time"]) if done else (None, None)
+
+
+def scan_one(symbol, max_days, ttl=60, buffer_pct=0.25, fund=None):
     key = (symbol, max_days)
     hit = _scan_cache.get(key)
-    if hit and time.time() - hit[0] < 60:
+    if hit and time.time() - hit[0] < ttl and hit[2] == buffer_pct:
         return hit[1]
+    _scan_ctx.on = True                       # requests from here wait their turn (rate limit)
     try:
+        phase, _, today = session_phase()
         if DEMO:
             chain = json.loads(DEMO_PATH.read_text())
-            r = gex.compute(chain, max_days=max_days, now=datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc))
+            now_c = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
+            r = gex.compute(chain, max_days=max_days, now=now_c)
             r["emBands"] = {k: {**v, "upper": 627.52 + v["move"], "lower": 627.52 - v["move"]}
                             for k, v in (r.get("em") or {}).items()}
         else:
-            chain = fetch_chain(symbol, max_days, strike_count_for(symbol, 60))
+            now_c = None
+            chain = fetch_chain(symbol, max(max_days, SCAN_CHAIN_DAYS), strike_count_for(symbol, 60))
             r = gex.compute(chain, max_days=max_days)
-            apply_vol_context(symbol, r)
+            if ttl <= 60:
+                apply_vol_context(symbol, r)
+            else:       # big lists: one request per symbol (Schwab limit); the 45-day context only if already loaded
+                hit = _vol_cache.get(symbol)
+                if hit and time.time() - hit[0] < 1800:
+                    r["events"] = hit[1]["events"]
+                    if hit[1]["em"]:
+                        r["em"] = hit[1]["em"]
             r["emBands"] = em_bands(symbol, r)
         spot = r["spot"]
         pct = lambda x: None if x is None else round((x / spot - 1) * 100, 2)
@@ -953,31 +1094,114 @@ def scan_one(symbol, max_days):
             "emPos": round((spot - em["lower"]) / (em["upper"] - em["lower"]) * 100) if em and em["upper"] > em["lower"] else None,
             "atmIV": r["atmIV"], "hot": hot,
             "event": r["events"][0] if r.get("events") else None,
+            "window": max_days,
         }
+        # --- size: hedge demand vs average daily dollar volume (primary), market cap (secondary)
+        adv, adv_n, adv_why = scan_adv(symbol, today)
+        row.update({"adv": round(adv) if adv else None, "advDays": adv_n, "norm": None, "normNote": adv_why})
+        if adv:
+            row["norm"] = round(spx.hedge_pct(r["netGEX"], adv), 2)
+        caps = spx.market_caps((fund or {}).get(symbol), spot)
+        row["cap"], row["floatCap"], row["capSrc"] = caps["cap"], caps["floatCap"], caps["src"]
+        base_cap = caps["floatCap"] or caps["cap"]
+        row["capBp"] = round(r["netGEX"] * 1e6 / base_cap * 1e4, 2) if base_cap else None   # basis points
+        if symbol in INDEX_LIKE:
+            row["capNote"] = "index: no market cap"
+        # --- where the gamma sits in time; levels that expire; pinning
+        expo = gex.expiry_exposure(chain, max(max_days, SCAN_CHAIN_DAYS), now_c)
+        row["conc"] = spx.concentration(expo)
+        exps = r.get("expirations") or []
+        front = exps[0] if exps else None
+        fdte = next((e["dte"] for e in expo if e["exp"] == front), None)
+        row["frontExp"], row["frontDte"] = front, fdte
+        heat = r.get("heatmap")
+        def gone(strike):
+            sh = spx.front_share(heat, strike) if strike is not None else None
+            return round(sh * 100) if sh is not None and fdte is not None and fdte <= 2 else None
+        row["wallExpire"] = {"call": gone(row["callWall"]), "put": gone(row["putWall"])}
+        today_d = date.fromisoformat(today)
+        row["pin"] = spx.pin_risk(r["byStrike"], heat, spot, row["emPct"], front, fdte, today_d, gex.expiry_kind)
+        row["liq"] = spx.option_liquidity(chain, spot, max_days)
+        # --- own history: percentile and day-over-day change (only from sessions this app recorded)
+        past = GEXHIST.before(symbol, max_days, today)
+        row["hist"] = spx.history_view(past, r["netGEX"])
+        row["chg"] = spx.day_change(past, r["netGEX"], spot, r.get("profile"))
+        if phase in ("open", "mid", "last") and not DEMO:      # in-session readings only; the last one is ~the close
+            GEXHIST.record(symbol, max_days, today, {"net": r["netGEX"], "norm": row["norm"], "spot": spot,
+                                                    "near": (row["conc"] or {}).get("nearPct"), "t": int(time.time())})
+        # --- regime, switched only on a 5-minute close beyond the flip +/- buffer
+        row["regimeState"] = REGIME.update(symbol, spot, r["flip"], r["regime"], buffer_pct,
+                                           lambda: last_5m_close(symbol),
+                                           in_session=phase in ("open", "mid", "last") and not DEMO)
     except Exception as e:
         row = {"symbol": symbol, "error": friendly_error(e)[:200]}
-    _scan_cache[key] = (time.time(), row)
+    finally:
+        _scan_ctx.on = False
+    _scan_cache[key] = (time.time(), row, buffer_pct)
     return row
 
 
 @app.route("/api/scan")
 def api_scan():
-    syms = [x.strip().upper() for x in request.args.get("symbols", "QQQ,SPY").split(",") if x.strip()][:30]
+    syms = opp.parse_symbols(request.args.get("symbols", "QQQ,SPY"))
+    total = len(syms)
+    syms = syms[:SCAN_MAX]
     max_days = int(request.args.get("days", 7))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        rows = list(pool.map(lambda s: scan_one(s, max_days), syms))
-    return jsonify({"rows": rows, "updated": datetime.now().strftime("%H:%M:%S")})
+    try:
+        buf = min(2.0, max(0.0, float(request.args.get("buffer", 0.25))))
+    except ValueError:
+        buf = 0.25
+    ttl = scan_ttl(len(syms))
+    _scan_ctx.on = True
+    try:
+        fund = fundamentals(syms)
+    finally:
+        _scan_ctx.on = False
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        rows = list(pool.map(lambda s_: scan_one(s_, max_days, ttl, buf, fund), syms))
+    rows = [dict(x) for x in rows]            # scores are relative to this list: don't touch the cached rows
+    spx.score_rows(rows)
+    ranked = sorted((x for x in rows if not x.get("error") and x.get("score") and not x["score"]["thin"]),
+                    key=lambda x: -x["score"]["points"])
+    top = [{"symbol": x["symbol"], **x["score"]} for x in ranked[:10]]
+    alerts = REGIME.recent(syms, time.time() - 4 * 3600)
+    if not DEMO:
+        remember_scan_symbols(syms)                    # the daily chain snapshots include this list
+        try:
+            track_scan(rows, top, in_session())
+        except Exception as e:  # noqa: BLE001 - tracking must never break the scanner
+            print("[track] scan:", type(e).__name__, e)
+    return jsonify({"rows": rows, "top": top, "alerts": alerts, "buffer": buf,
+                    "updated": datetime.now().strftime("%H:%M:%S"), "count": len(syms),
+                    "total": total, "max": SCAN_MAX, "refreshSec": ttl})
+
+
+@app.route("/api/symbols/parse", methods=["POST"])
+def api_symbols_parse():
+    """A symbol list from an uploaded file (.xlsx, .csv, .txt): {name, b64} -> {symbols}."""
+    import base64
+    body = request.get_json(silent=True) or {}
+    try:
+        data = base64.b64decode(str(body.get("b64") or ""), validate=False)[:5_000_000]
+        syms = opp.symbols_from_file(str(body.get("name") or ""), data)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Couldn't read that file ({type(e).__name__}). Save it as .xlsx or .csv and try again."}), 400
+    if not syms:
+        return jsonify({"error": "No ticker symbols found in that file (looked for a 'Symbol' or 'Ticker' column)."}), 400
+    return jsonify({"symbols": syms, "count": len(syms)})
 
 
 # ---------------------------------------------------------------- positions (read-only)
 _pos_cache: dict = {}
 
 
-@app.route("/api/positions")
-def api_positions():
+def positions_data():
+    """Positions from Schwab (cached 10 s). Returns (data, None) or (last good data marked stale / None, error text)."""
     hit = _pos_cache.get("p")
     if hit and time.time() - hit[0] < 10:
-        return jsonify(hit[1])
+        return hit[1], None
     try:
         data = acct.demo() if DEMO else acct.snapshot(client)
         # an underlying with no quote: use the price from an option chain already loaded
@@ -1000,10 +1224,19 @@ def api_positions():
         else:
             text = friendly_error(e)
         if hit:   # keep showing the last positions, marked as stale
-            return jsonify({**hit[1], "stale": f"{text[:200]} Showing positions from {hit[1].get('updated')}."})
-        return jsonify({"error": text[:300]}), 500
+            return {**hit[1], "stale": f"{text[:200]} Showing positions from {hit[1].get('updated')}."}, None
+        return None, text[:300]
+    API_HEALTH["ok"] = time.time()
     data["updated"] = datetime.now().strftime("%H:%M:%S")
     _pos_cache["p"] = (time.time(), data)
+    return data, None
+
+
+@app.route("/api/positions")
+def api_positions():
+    data, err = positions_data()
+    if err:
+        return jsonify({"error": err}), 500
     return jsonify(data)
 
 
@@ -1270,6 +1503,34 @@ def log_live_setups(symbol, max_days, setups, phase, vol):
 _edge_threads: dict = {}
 
 
+_edge_refreshed: dict = {}
+
+
+def edge_refresh(symbol, max_days, min_gap=0):
+    """Grow the intraday track record: replay logged session levels not yet studied (background thread) and
+    settle the results of live setups. Called by the Edge tab and, hourly, by the day-trade scan, so day-trade
+    records build without opening anything."""
+    key = (symbol, max_days)
+    if min_gap and time.time() - _edge_refreshed.get(key, 0) < min_gap:
+        return
+    _edge_refreshed[key] = time.time()
+    _, _, today = session_phase()
+    over = session_over_today()
+    snaps = LEVELLOG.snapshots(symbol, max_days)
+    done = EDGE.load(symbol, max_days)["days"]
+    todo = [s for s in snaps[-60:] if s["date"] not in done and (s["date"] < today or (s["date"] == today and over))]
+    th = _edge_threads.get(key)
+    if todo and not (th and th.is_alive()):
+        th = threading.Thread(target=EDGE.replay, daemon=True, args=(
+            symbol, max_days, snaps, lambda d: bars_with_volume(symbol, d), lambda d: rv_before(symbol, d), today, over))
+        _edge_threads[key] = th
+        th.start()
+    try:
+        EDGE.resolve_live(symbol, max_days, lambda d: bars_with_volume(symbol, d)[1], today, over)
+    except Exception as e:  # noqa: BLE001
+        print(f"[edge] live results not updated: {type(e).__name__}: {e}")
+
+
 @app.route("/api/edge")
 def api_edge():
     symbol = request.args.get("symbol", "QQQ").upper().strip()
@@ -1277,28 +1538,14 @@ def api_edge():
         max_days = int(request.args.get("days", 7))
         if DEMO:
             return jsonify(demo_edge())
-        phase, _, today = session_phase()
-        over = session_over_today()
-        snaps = LEVELLOG.snapshots(symbol, max_days)
-        done = EDGE.load(symbol, max_days)["days"]
-        todo = [s for s in snaps[-60:] if s["date"] not in done and (s["date"] < today or (s["date"] == today and over))]
-        th = _edge_threads.get((symbol, max_days))
-        if todo and not (th and th.is_alive()):
-            th = threading.Thread(target=EDGE.replay, daemon=True, args=(
-                symbol, max_days, snaps, lambda d: bars_with_volume(symbol, d), lambda d: rv_before(symbol, d), today, over))
-            _edge_threads[(symbol, max_days)] = th
-            th.start()
-        try:
-            EDGE.resolve_live(symbol, max_days, lambda d: bars_with_volume(symbol, d)[1], today, over)
-        except Exception as e:  # noqa: BLE001
-            print(f"[edge] live results not updated: {type(e).__name__}: {e}")
+        edge_refresh(symbol, max_days)
         try:
             vol = vol_now(symbol, cached_build(symbol, max_days, tf="5m"))
         except Exception:  # noqa: BLE001
             vol = None
         job = dict(EDGE.jobs.get((symbol, max_days)) or {})
         return jsonify({"symbol": symbol, "report": EDGE.report(symbol, max_days), "pooled": EDGE.report("*", max_days),
-                        "pooledSymbols": EDGE.symbols(max_days), "job": job, "vol": vol, "snapshots": len(snaps),
+                        "pooledSymbols": EDGE.symbols(max_days), "job": job, "vol": vol, "snapshots": len(LEVELLOG.snapshots(symbol, max_days)),
                         "minN": edg.MIN_N, "minNOpt": edg.MIN_N_OPT})
     except Exception as e:  # noqa: BLE001
         return jsonify({"error": friendly_error(e)}), 500
@@ -1761,11 +2008,35 @@ def risk_status():
     return st
 
 
+def with_portfolio_limits(st):
+    """Add portfolio limit warnings (Portfolio risk tab) to the daily risk status, so the chip and banner show them."""
+    lim = PLIM.get()
+    if not lim["enabled"]:
+        return st
+    try:
+        pv = portfolio_view()
+    except Exception as e:  # noqa: BLE001
+        st.setdefault("msgs", []).append("Portfolio limits: couldn't check (" + friendly_error(e)[:80] + ")")
+        return st
+    rank = {"off": 0, "ok": 1, "warn": 2, "hit": 3}
+    lv = st.get("level", "off")
+    if lv == "off":
+        lv = "ok"
+    for x in pv.get("limits") or []:
+        if x["level"] in ("warn", "hit"):
+            st.setdefault("msgs", []).append(f"{x['name']}: {x['text']} - {x['pct']}% of your limit" + (" (over)" if x["level"] == "hit" else ""))
+            if rank[x["level"]] > rank[lv]:
+                lv = x["level"]
+    st["level"] = lv
+    st["portfolio"] = [{k: x[k] for k in ("name", "level", "pct")} for x in pv.get("limits") or []]
+    return st
+
+
 @app.route("/api/risk", methods=["GET", "POST"])
 def api_risk():
     if request.method == "POST":
         RISK.update(request.get_json(silent=True) or {})
-    return jsonify(risk_status())
+    return jsonify(with_portfolio_limits(risk_status()))
 
 
 # ---------------------------------------------------------------- opportunity scanner
@@ -1773,7 +2044,8 @@ OPP_SETTINGS = HIST_DIR / "opps_settings.json"
 OPP_LATEST = HIST_DIR / "opps_latest.json"
 OPP_LOG = HIST_DIR / "opps_log.json"
 DAILY_DIR = HIST_DIR / "daily"
-OPP_DEFAULTS = {"minProb": 0.60, "minTrades": 20, "minExp": 0.05, "maxTop": 5, "dayScan": True, "movers": True}
+OPP_DEFAULTS = {"minProb": 0.60, "minTrades": 20, "minExp": 0.05, "maxTop": 5, "dayScan": True, "movers": True,
+                "untested": True}
 MOVERS_MAX = 30
 DAY_LIQUID = ["SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "AMD", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "PLTR",
               "MU", "NFLX", "COIN", "SMCI", "MSTR", "XSP", "SPX"]
@@ -1813,6 +2085,8 @@ def opp_save_settings(body):
         s["dayScan"] = bool(body["dayScan"])
     if "movers" in body:
         s["movers"] = bool(body["movers"])
+    if "untested" in body:
+        s["untested"] = bool(body["untested"])
     tmp = OPP_SETTINGS.with_suffix(".tmp")
     tmp.write_text(json.dumps(s))
     tmp.replace(OPP_SETTINGS)
@@ -1855,6 +2129,7 @@ def daily_bars(symbol):
         if fresh:
             _daily_mem[symbol] = hit
             return hit["bars"]
+    _chain_rate_gate()              # counts toward the shared request budget (waits only inside the scanner)
     # throttle: stay well inside Schwab's request limits while scanning ~200 symbols
     wait = 0.5 - (time.time() - _last_hist_call[0])
     if wait > 0:
@@ -2042,27 +2317,42 @@ def build_trade(sym, setup, side, kind, price, stop_u, t1_u, t2_u, hold_days, ch
 
 
 def qualify(item, settings):
-    """Apply the filters to a priced trade (also re-run on every view, so changed filters apply at once)."""
+    """Apply the filters to a priced trade (also re-run on every view, so changed filters apply at once).
+    Day trades with no intraday history yet can be shown as 'untested': judged on market odds and option value only."""
+    item["untested"] = False
     if not item.get("scored"):
+        item["fails"] = ["unpriced"]
         return item                       # never priced (missed entry, no contract...): keeps its reason
     st = item.get("record") or {}
     n, p_bt, odds = st.get("n") or 0, st.get("win"), item.get("marketOdds")
-    reasons = []
+    no_history = item.get("type") == "day" and n < settings["minTrades"]
+    reasons, fails = [], []
     if n < settings["minTrades"]:
-        reasons.append(f"only {n} past trades (needs {settings['minTrades']})")
-    if p_bt is not None and p_bt < settings["minProb"]:
-        reasons.append(f"track record {p_bt:.0%} under {settings['minProb']:.0%}")
+        fails.append("trades")
+        reasons.append(f"no day-trade history for this setup yet ({n} of {settings['minTrades']} logged; it builds daily)"
+                       if item.get("type") == "day" else f"only {n} past trades (needs {settings['minTrades']})")
+    if p_bt is not None and n and p_bt < settings["minProb"]:
+        fails.append("prob"); reasons.append(f"track record {p_bt:.0%} under {settings['minProb']:.0%}")
     if odds is not None and odds < settings["minProb"]:
-        reasons.append(f"market odds {odds:.0%} under {settings['minProb']:.0%}")
-    if st.get("exp") is not None and st["exp"] < settings["minExp"]:
-        reasons.append(f"average result {st['exp']:+.2f}R too low")
+        fails.append("odds"); reasons.append(f"market odds {odds:.0%} under {settings['minProb']:.0%}")
+    if n and st.get("exp") is not None and st["exp"] < settings["minExp"]:
+        fails.append("exp"); reasons.append(f"average result {st['exp']:+.2f}R too low")
     if item.get("ev") is not None and item["ev"] <= 0:
-        reasons.append("negative expected value on the option")
+        fails.append("ev"); reasons.append("negative expected value on the option")
     if item.get("event"):
-        reasons.append("event before expiration")
+        fails.append("event"); reasons.append("event before expiration")
+    if no_history and settings.get("untested", True) and set(fails) <= {"trades", "prob", "exp"} \
+            and odds is not None and odds >= settings["minProb"]:
+        item["untested"] = True           # passes everything that doesn't need history
+    item["fails"] = fails
     item["reason"] = "; ".join(reasons) if reasons else None
     item["qualified"] = not reasons
     return item
+
+
+BLOCK_TEXT = {"exp": "average result too low", "ev": "option overpriced for the move (negative value)",
+              "odds": "market odds too low", "prob": "track record too low", "trades": "not enough history",
+              "event": "event before expiration", "unpriced": "entry missed / no suitable contract"}
 
 
 # ---- today's top movers (Schwab /movers): added to the swing scan so a stock that suddenly gets active isn't missed
@@ -2262,6 +2552,10 @@ def run_day_scan():
                     log_live_setups(sym, 7, setups, phase, vol_now(sym, r))
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    edge_refresh(sym, 7, min_gap=3600)       # keep this symbol's day-trade record growing
+                except Exception as e:  # noqa: BLE001
+                    print(f"[opps] edge refresh {sym}: {type(e).__name__}: {e}")
             live = [s for s in setups if s["status"] == "active" and (DEMO or now_ts - (s["time"] + 300) <= 20 * 60)]
             if not live:
                 continue
@@ -2350,6 +2644,7 @@ def opp_run(kinds):
     """Run the requested scans (one at a time)."""
     if not _opp_lock.acquire(blocking=False):
         return
+    _scan_ctx.on = True            # shares the request budget with the scanner; no debug chain files
     try:
         OPP["state"] = "running"
         res = dict(OPP.get("result") or {})
@@ -2362,6 +2657,10 @@ def opp_run(kinds):
         OPP["result"] = res
         OPP["error"] = None
         try:
+            track_opps(res)
+        except Exception as e:  # noqa: BLE001
+            print("[track] opportunities:", type(e).__name__, e)
+        try:
             tmp = OPP_LATEST.with_suffix(".tmp")
             tmp.write_text(json.dumps({"saved": time.time(), "result": res}))
             tmp.replace(OPP_LATEST)
@@ -2371,6 +2670,7 @@ def opp_run(kinds):
         OPP["error"] = friendly_error(e)
         print("[opps] scan failed:", OPP["error"])
     finally:
+        _scan_ctx.on = False
         OPP["state"] = "idle"
         OPP["progress"] = ""
         _opp_lock.release()
@@ -2438,12 +2738,18 @@ def opp_view():
     sw, dy = res.get("swing") or {}, res.get("day") or {}
     items = [qualify(dict(x), s) for x in (sw.get("items") or []) + (dy.get("items") or [])]
     allq = [x for x in items if x.get("qualified")]
+    untested = [x for x in items if x.get("untested")]
+    untested.sort(key=lambda x: -(x.get("score") or -9))
     allq.sort(key=lambda x: -(x.get("score") or -9))
     top = allq[:s["maxTop"]]
     more = allq[s["maxTop"]:]
-    watching = [x for x in items if not x.get("qualified")]
+    watching = [x for x in items if not x.get("qualified") and not x.get("untested")]
+    blockers = {}
+    for x in watching:
+        for f in x.get("fails") or []:
+            blockers[BLOCK_TEXT.get(f, f)] = blockers.get(BLOCK_TEXT.get(f, f), 0) + 1
     watching.sort(key=lambda x: (-(x.get("prob") or 0), x["symbol"]))
-    return {"top": top, "more": more, "watching": watching[:80], "settings": s, "market": sw.get("market"),
+    return {"top": top, "more": more, "untested": untested[:10], "blockers": blockers, "watching": watching[:80], "settings": s, "market": sw.get("market"),
             "skipped": sw.get("skipped", []), "scanned": sw.get("scanned"), "candidates": sw.get("candidates"),
             "signalDay": sw.get("signalDay"), "record": sw.get("record"), "daySymbols": dy.get("symbols"),
             "movers": sw.get("movers"),
@@ -2472,8 +2778,15 @@ def api_opps_scan():
 def api_opps_watchlist():
     """Save a watchlist sent from the page (the thinkorswim .csv export) as watchlist.csv in this folder."""
     body = request.get_json(silent=True) or {}
-    text = str(body.get("text") or "")[:500_000]
-    syms = opp.parse_watchlist(text)
+    if body.get("b64"):                     # an Excel / CSV file sent as-is
+        import base64
+        try:
+            syms = opp.symbols_from_file(str(body.get("name") or ""), base64.b64decode(str(body["b64"]))[:5_000_000])
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"error": str(e) if isinstance(e, ValueError) else "Couldn't read that file. Save it as .xlsx or .csv."}), 400
+    else:
+        text = str(body.get("text") or "")[:500_000]
+        syms = opp.parse_watchlist(text) or opp.parse_symbols(text)
     if not syms:
         return jsonify({"error": "No symbols found in that file. Use thinkorswim's watchlist menu -> Export to file (.csv)."}), 400
     path = HERE / "watchlist.csv"
@@ -2489,19 +2802,593 @@ def api_opps_settings():
     s = opp_save_settings(request.get_json(silent=True) or {})
     return jsonify({**opp_view(), "settings": s})
 
+# ================================================================ pro tools
+# chain snapshots (your own options history), signal tracking, portfolio risk, health / backups / keep-awake
+import snapshots as snp  # noqa: E402
+import tracker as trk  # noqa: E402
+import portfolio as pf  # noqa: E402
+import ops  # noqa: E402
+
+CHAINS = snp.ChainStore(HIST_DIR / "chains")
+TRACK = trk.SignalLog(HIST_DIR / "signals.json")
+PLIM = pf.PortfolioLimits(HIST_DIR / "portfolio_limits.json")
+OPS_STATE_PATH = HIST_DIR / "ops_state.json"
+OPS = ops.read_json(OPS_STATE_PATH, {}) or {}
+SCAN_SYMS_PATH = HIST_DIR / "scan_symbols.json"
+LOG_DIR = HERE / "logs"
+AWAKE = ops.KeepAwake()
+BOOT = time.time()
+BACKGROUND = False
+CORE_SYMBOLS = ["SPY", "QQQ", "IWM", "SPX"]
+SNAPSHOT_DAYS, SNAPSHOT_STRIKES, SNAPSHOT_MAX = 60, 100, 250
+_ops_lock = threading.Lock()
+_betas: dict = {}
+
+
+def ops_save(**kw):
+    with _ops_lock:
+        OPS.update(kw)
+        ops.write_json(OPS_STATE_PATH, OPS)
+
+
+def app_cfg() -> dict:
+    if DEMO:
+        return {}
+    return ops.read_json(CONFIG_PATH, {}) or {}
+
+
+def in_session() -> bool:
+    return not DEMO and session_phase()[0] in ("open", "mid", "last")
+
+
+def et_day_of(ts):
+    return datetime.fromtimestamp(ts, cdl.ET).date().isoformat() if cdl.ET else datetime.fromtimestamp(ts).date().isoformat()
+
+
+# ---------------------------------------------------------------- which symbols get a daily snapshot
+def remember_scan_symbols(syms):
+    old = ops.read_json(SCAN_SYMS_PATH, [])
+    if old != syms:
+        ops.write_json(SCAN_SYMS_PATH, syms)
+
+
+def tracked_symbols():
+    """Core ETFs/index + the Scanner list + the Opportunities watchlist + what you hold. At most 250."""
+    out = list(CORE_SYMBOLS)
+    out += ops.read_json(SCAN_SYMS_PATH, []) or []
+    try:
+        out += opp_watchlist()[1]
+    except Exception:  # noqa: BLE001
+        pass
+    hit = _pos_cache.get("p")
+    if hit:
+        out += [str(r.get("underlying") or "").replace("$", "") for r in hit[1].get("positions", [])]
+    seen, res = set(), []
+    for x in out:
+        x = (x or "").upper().strip()
+        if x and x not in seen and not x.startswith("/"):
+            seen.add(x)
+            res.append(x)
+    return res[:SNAPSHOT_MAX]
+
+
+def snapshot_fetch(sym):
+    _scan_ctx.on = True                       # shares the request budget with the scanner
+    try:
+        return _fetch_chain(sym, SNAPSHOT_DAYS, SNAPSHOT_STRIKES)
+    finally:
+        _scan_ctx.on = False
+
+
+def snapshot_due(now_et=None):
+    """Today's snapshot is due once today's session has closed (15 minutes after), until the next morning."""
+    if DEMO:
+        return None
+    phase, _, today = session_phase()
+    if phase != "closed":
+        return None
+    close = todays_close()
+    if close is False:
+        return None
+    if close and datetime.now(timezone.utc) < close + timedelta(minutes=15):
+        return None
+    return today
+
+
+def run_snapshot_job(day):
+    syms = tracked_symbols()
+    ops_save(snapshotRunning={"day": day, "symbols": len(syms), "started": int(time.time())})
+    res = snp.run_snapshots(CHAINS, syms, day, snapshot_fetch)
+    res["symbols"] = len(syms)
+    ops_save(snapshot=res, snapshotRunning=None)
+    return res
+
+
+# ---------------------------------------------------------------- signals: record
+def track_scan(rows, top, phase_ok):
+    """Top 10 entries, pins and confirmed regime switches from a Scanner pass (market hours only)."""
+    if not phase_ok:
+        return
+    now = int(time.time())
+    day = today_et()
+    by = {r["symbol"]: r for r in rows if not r.get("error")}
+    for t in top:
+        r = by.get(t["symbol"])
+        if not r or not r.get("nearest"):
+            continue
+        n = r["nearest"]
+        TRACK.add({"id": f"top10|{r['symbol']}|{day}|{r['window']}", "kind": "top10", "symbol": r["symbol"], "day": day,
+                   "time": now, "spot": r["spot"], "regime": r["regime"], "points": t["points"],
+                   "parts": {p["key"]: p["points"] for p in t.get("parts", [])},
+                   "level": {"name": n["level"], "value": n["value"], "distPct": n["distPct"], "em": n["em"]},
+                   "emPct": r.get("emPct"), "norm": r.get("norm"), "netGEX": r["netGEX"], "window": r["window"]})
+    for r in by.values():
+        if r.get("pin"):
+            p = r["pin"]
+            TRACK.add({"id": f"pin|{r['symbol']}|{p['exp']}|{p['strike']}", "kind": "pin", "symbol": r["symbol"], "day": day,
+                       "time": now, "spot": r["spot"], "strike": p["strike"], "exp": p["exp"], "distPct": p["distPct"],
+                       "frontShare": p["frontShare"], "friday": p.get("friday"), "emPct": r.get("emPct"), "regime": r["regime"]})
+        sw = (r.get("regimeState") or {}).get("switch")
+        if sw:
+            TRACK.add({"id": "regime|" + sw["id"], "kind": "regime", "symbol": r["symbol"], "day": et_day_of(sw["time"]),
+                       "time": int(sw["time"]), "spot": r["spot"], "from": sw["from"], "to": sw["to"], "flip": sw["flip"],
+                       "close": sw["close"], "buffer": sw["buffer"], "emPct": r.get("emPct")})
+
+
+def track_opps(res):
+    """Opportunities trades that were shown (qualified, or untested day trades) with the option quote then."""
+    if DEMO:
+        return
+    s = opp_settings()
+    for part in ("swing", "day"):
+        for x in (res.get(part) or {}).get("items") or []:
+            q = qualify(dict(x), s)
+            if not (q.get("qualified") or q.get("untested")) or not x.get("contract") or not x.get("plan"):
+                continue
+            c = x["contract"]
+            now = int(time.time())
+            TRACK.add({"id": f"trade|{x.get('id') or x['symbol'] + '|' + x['setup'] + '|' + today_et()}|{x['type']}",
+                       "kind": "trade", "symbol": x["symbol"], "day": today_et(), "time": now, "type": x["type"],
+                       "setup": x["setup"], "side": x["side"], "dir": x["dir"], "untested": bool(q.get("untested")),
+                       "spot": x["under"]["price"], "under": x["under"], "plan": x["plan"], "prob": x.get("prob"),
+                       "signalTime": x.get("signalTime"), "hold": x.get("hold"),
+                       "contract": {"symbol": c.get("symbol"), "strike": c["strike"], "exp": c["exp"], "cp": "C" if x["dir"] == "CALL" else "P",
+                                    "bid": c.get("bid"), "ask": c.get("ask"), "iv": c.get("iv"), "delta": c.get("delta")}})
+
+
+# ---------------------------------------------------------------- signals: score against what happened
+def session_days():
+    """Completed session dates from SPY's daily bars (+ today once it has closed)."""
+    bars = demo_daily("SPY") if DEMO else daily_bars("SPY")
+    days = sorted({datetime.fromtimestamp(b["time"], timezone.utc).date().isoformat() for b in bars})
+    today = today_et()
+    if session_over_today() and session_phase()[0] == "closed" and todays_close() is not False and today not in days:
+        days.append(today)
+    return days
+
+
+def resolve_signals(limit=80):
+    """Fill in outcomes for open signals whose sessions have finished. Limited per run (Schwab requests)."""
+    if DEMO:
+        return {"resolved": 0}
+    try:
+        sessions = session_days()
+    except Exception as e:  # noqa: BLE001
+        return {"error": friendly_error(e)[:120]}
+    today, over = today_et(), session_over_today()
+    finished = lambda d: d in sessions and (d < today or over)      # noqa: E731
+    used, done, void = 0, 0, 0
+    _scan_ctx.on = True
+    try:
+        for sig in TRACK.open():
+            if used >= limit:
+                break
+            age = (date.fromisoformat(today) - date.fromisoformat(sig["day"])).days
+            try:
+                out = None
+                if sig["kind"] == "top10":
+                    d1 = trk.next_session(sig["day"], sessions)
+                    if d1 and finished(d1):
+                        b0 = [b for b in bars_for_day(sig["symbol"], sig["day"]) if b["time"] >= sig["time"] - 300]
+                        b1 = bars_for_day(sig["symbol"], d1)
+                        used += 2
+                        if b1:
+                            out = {"level": trk.level_outcome(sig["level"]["value"], sig["spot"], b0 + b1),
+                                   "rangeRatio": trk.range_ratio(b1, sig["spot"], sig.get("emPct")), "nextDay": d1}
+                elif sig["kind"] == "regime":
+                    if finished(sig["day"]):
+                        after = [b for b in bars_for_day(sig["symbol"], sig["day"]) if b["time"] >= sig["time"]]
+                        used += 1
+                        out = trk.regime_outcome(sig["to"], sig["flip"], sig["close"], after, sig["spot"], sig.get("emPct")) \
+                            or {"stuck": None, "note": "no bars after the switch"}
+                elif sig["kind"] == "pin":
+                    if finished(sig["exp"]):
+                        bx = bars_for_day(sig["symbol"], sig["exp"])
+                        used += 1
+                        if bx:
+                            out = trk.pin_outcome(sig["strike"], sig["spot"], bx[-1]["close"])
+                elif sig["kind"] == "trade":
+                    out = resolve_trade(sig, sessions, finished)
+                    used += 1
+                if out is not None:
+                    out["resolvedDay"] = today
+                    TRACK.update(sig["id"], status="done", outcome=out)
+                    done += 1
+                elif age > 45:
+                    TRACK.update(sig["id"], status="void", outcome={"note": "no data to score it after 45 days"})
+                    void += 1
+            except Exception as e:  # noqa: BLE001 - try again next run
+                print(f"[track] {sig['id']}: {type(e).__name__}: {e}")
+    finally:
+        _scan_ctx.on = False
+    res = {"resolved": done, "void": void, "requests": used, "time": int(time.time())}
+    ops_save(resolve=res)
+    return res
+
+
+def resolve_trade(sig, sessions, finished):
+    c = sig["contract"]
+    if sig["type"] == "day":
+        if not finished(sig["day"]):
+            return None
+        bars = [b for b in bars_for_day(sig["symbol"], sig["day"]) if b["time"] >= sig["time"]]
+        u = sig["under"]
+        r = trk.day_trade_R({"entry": u["price"], "stop": u["stop"], "t1": u["t1"], "t2": u["t2"]}, sig["side"], bars)
+        if r is None:
+            return {"R": None, "note": "no bars after the signal"}
+        R, px, how, j = r
+        at_close = how in ("close", "T1 then close")
+        mark = CHAINS.mark(sig["symbol"], sig["day"], c["exp"], c["cp"], c["strike"]) if at_close else None
+        return {"R": round(R, 3), "how": how, "exitPrice": round(px, 2),
+                "option": trk.option_return(c, px, bars[j]["time"] + 300, at_close, mark)}
+    # swing: the backtest's own rules on daily bars
+    bars = daily_bars(sig["symbol"])
+    cb = opp.completed_bars(bars, et_now().date(), session_over_today())
+    idx = next((k for k, b in enumerate(cb) if b["time"] == sig.get("signalTime")), None)
+    if idx is None:
+        return None
+    ind = opp.indicators(cb)
+    res = opp.simulate(ind, idx, sig["side"], sig["setup"])
+    if not res:
+        return None
+    R, j, how = res
+    sm = opp.SETUPS[sig["setup"]][0]
+    e, risk = ind.o[idx + 1], sm * ind.atr14[idx]
+    px = e + R * risk if sig["side"] == "long" else e - R * risk
+    exit_day = datetime.fromtimestamp(cb[j]["time"], timezone.utc).date().isoformat()
+    at_close = how == "time"
+    mark = CHAINS.mark(sig["symbol"], exit_day, c["exp"], c["cp"], c["strike"]) if at_close else None
+    exit_ts = int(datetime.fromisoformat(exit_day).replace(hour=21, tzinfo=timezone.utc).timestamp()) if at_close else cb[j]["time"] + 15 * 3600
+    return {"R": round(float(R), 3), "how": how, "exitPrice": round(px, 2), "exitDay": exit_day,
+            "option": trk.option_return(c, px, exit_ts, at_close, mark)}
+
+
+@app.route("/api/track")
+def api_track():
+    sigs = TRACK.all()
+    out = trk.summary(sigs)
+    recent = sorted(sigs, key=lambda x: -x.get("time", 0))[:300]
+    return jsonify({"summary": out, "recent": recent, "demo": DEMO, "total": len(sigs), "resolve": OPS.get("resolve"),
+                    "snapshots": CHAINS.stats(), "updated": datetime.now().strftime("%H:%M:%S")})
+
+
+@app.route("/api/track.csv")
+def api_track_csv():
+    return Response(trk.to_csv(TRACK.all()), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=gex-signals-{today_et()}.csv"})
+
+
+@app.route("/api/track/resolve", methods=["POST"])
+def api_track_resolve():
+    return jsonify(resolve_signals())
+
+
+# ---------------------------------------------------------------- portfolio risk
+def get_betas(unds):
+    """60-day beta vs SPY per underlying (cached for the day). Index / S&P trackers = 1."""
+    day = today_et()
+    spy = None
+    out = {}
+    for u in unds:
+        key = u.replace("$", "")
+        if key in pf.INDEX_BETA1:
+            out[u] = 1.0
+            continue
+        hit = _betas.get(key)
+        if hit and hit[0] == day:
+            out[u] = hit[1]
+            continue
+        try:
+            if spy is None:
+                spy = [b["close"] for b in (demo_daily("SPY") if DEMO else daily_bars("SPY"))]
+            bs_ = [b["close"] for b in (demo_daily(key) if DEMO else daily_bars(key))]
+            b = pf.beta(bs_, spy)
+        except Exception:  # noqa: BLE001
+            b = None
+        _betas[key] = (day, b)
+        out[u] = b
+    return out
+
+
+def portfolio_view(mode=None, horizon=None):
+    data, err = positions_data()
+    lim = PLIM.get()
+    mode = mode if mode in ("beta", "same") else lim["mode"]
+    horizon = lim["horizon"] if horizon is None else horizon
+    if err:
+        return {"error": err, "limits": lim}
+    pos = data.get("positions", [])
+    unds = sorted({p["underlying"] for p in pos if p.get("underlying")})
+    betas = get_betas(unds)
+    spy_px = next((p.get("undPrice") for p in pos if p.get("underlying") == "SPY"), None)
+    if not spy_px:
+        try:
+            spy_px = (demo_daily("SPY") if DEMO else daily_bars("SPY"))[-1]["close"]
+        except Exception:  # noqa: BLE001
+            spy_px = None
+    legs, notes = pf.legs(pos)
+    st = pf.stress(legs, {u: (b if b is not None else 1.0) for u, b in betas.items()}, mode, horizon)
+    tot = pf.totals(pos, {u: (b if b is not None else 1.0) for u, b in betas.items()}, spy_px)
+    by_und = []
+    for u in unds:
+        ps = [p for p in pos if p.get("underlying") == u]
+        t = pf.totals(ps, {u: betas.get(u) if betas.get(u) is not None else 1.0}, spy_px)
+        by_und.append({"underlying": u, "beta": betas.get(u), "betaAssumed": betas.get(u) is None, "positions": len(ps),
+                       "price": next((p.get("undPrice") for p in ps if p.get("undPrice")), None),
+                       **{k: t[k] for k in ("dollarDelta", "betaDollarDelta", "gamma1pct", "theta", "vega")},
+                       "worstPL": (st.get("worstByUnderlying") or {}).get(u)})
+    for u in unds:
+        if betas.get(u) is None:
+            notes.append(f"{u}: not enough price history for a beta - 1.0 assumed")
+    limits = pf.check_limits(lim, tot, st)
+    return {"totals": tot, "stress": st, "byUnderlying": by_und, "limits": limits, "settings": lim, "notes": notes,
+            "positions": len(pos), "stale": data.get("stale"), "spy": spy_px, "demo": DEMO,
+            "updated": datetime.now().strftime("%H:%M:%S")}
+
+
+@app.route("/api/portfolio", methods=["GET", "POST"])
+def api_portfolio():
+    if request.method == "POST":
+        PLIM.update(request.get_json(silent=True) or {})
+    mode = request.args.get("mode")
+    hz = request.args.get("horizon")
+    try:
+        out = portfolio_view(mode, None if hz is None else (1 if hz == "1" else 0))
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": friendly_error(e)[:300]}), 500
+    return jsonify(out), (500 if out.get("error") and "totals" not in out else 200)
+
+
+# ---------------------------------------------------------------- health
+def _check(name, level, text, detail=""):
+    return {"name": name, "level": level, "text": text, "detail": detail}
+
+
+def health():
+    now = time.time()
+    phase, _, today = session_phase()
+    cks = []
+    if DEMO:
+        cks.append(_check("Schwab", "ok", "Demo mode: sample data, no Schwab connection"))
+    else:
+        ok_age = now - API_HEALTH["ok"] if API_HEALTH["ok"] else None
+        recent_err = API_HEALTH["errAt"] and (not API_HEALTH["ok"] or API_HEALTH["errAt"] > API_HEALTH["ok"]) and now - API_HEALTH["errAt"] < 600
+        if recent_err:
+            cks.append(_check("Schwab", "bad", "Last request failed", API_HEALTH["err"] or ""))
+        elif ok_age is None:
+            cks.append(_check("Schwab", "warn", "No data loaded yet since the app started"))
+        else:
+            cks.append(_check("Schwab", "ok", f"Last successful request {int(ok_age // 60)} min ago" if ok_age >= 60 else "Connected"))
+        ls = login_status()
+        exp_h = ls.get("expiresInHours")
+        if LOGIN["state"] == "running":
+            cks.append(_check("Login", "warn", "Waiting for you to log in to Schwab in the browser"))
+        elif exp_h is None:
+            cks.append(_check("Login", "warn", "Login age unknown"))
+        elif exp_h <= 0:
+            cks.append(_check("Login", "bad", "Schwab login expired: click \"Log in to Schwab\""))
+        elif exp_h < 24:
+            cks.append(_check("Login", "warn", f"Schwab login expires in {exp_h:.0f} h: log in again today to avoid a gap"))
+        else:
+            cks.append(_check("Login", "ok", f"Schwab login valid for {exp_h / 24:.1f} more days"))
+        if streamer is None:
+            cks.append(_check("Live stream", "ok", "Off (set in config.json)"))
+        else:
+            stt = getattr(streamer, "status", "?")
+            lvl = "ok" if stt in ("live", "connected", "ok") or phase not in ("open", "mid", "last") else "warn"
+            cks.append(_check("Live stream", lvl, f"Status: {stt}", getattr(streamer, "message", "") or ""))
+    # opportunities scanner
+    ls_ = OPP.get("lastSwing")
+    if phase in ("open", "mid", "last") and opp_scanner is not None:
+        age = (now - ls_) / 60 if ls_ else None
+        cks.append(_check("Opportunities scan", "ok" if age is not None and age < 90 else "warn",
+                          f"Last swing scan {age:.0f} min ago" if age is not None else "No scan yet today", OPP.get("error") or ""))
+    # snapshots
+    snap = OPS.get("snapshot") or {}
+    stats = CHAINS.stats()
+    try:
+        last_sess = ops.last_trading_day(session_days(), today, session_over_today()) if not DEMO else None
+    except Exception:  # noqa: BLE001
+        last_sess = None
+    running = OPS.get("snapshotRunning")
+    if DEMO:
+        cks.append(_check("Chain snapshots", "ok", "Off in demo mode"))
+    elif running:
+        cks.append(_check("Chain snapshots", "ok", f"Saving {running['day']} now ({running['symbols']} symbols)"))
+    elif last_sess and (stats["lastDay"] or "") < last_sess:
+        close = todays_close() if last_sess == today else None
+        soon = bool(close) and datetime.now(timezone.utc) < close + timedelta(minutes=45)
+        if soon:
+            cks.append(_check("Chain snapshots", "ok", f"Today's snapshot runs 15 minutes after the close ({stats['files']} files saved so far)"))
+        else:
+            lvl = "warn" if stats["lastDay"] is None else "bad"
+            cks.append(_check("Chain snapshots", lvl, f"Missing for {last_sess}" + (f" (last saved {stats['lastDay']})" if stats["lastDay"] else " (none saved yet)"),
+                              "Snapshots are taken after the close while the app is running. A missed day can't be recovered."))
+    else:
+        f = snap.get("failed") or {}
+        cks.append(_check("Chain snapshots", "warn" if f else "ok",
+                          f"{stats['symbols']} symbols, {stats['files']} files, {stats['bytes'] / 1e6:.0f} MB, last {stats['lastDay'] or '-'}",
+                          ("Failed: " + ", ".join(list(f)[:10])) if f else ""))
+    # backups
+    bk = OPS.get("backup") or {}
+    if DEMO:
+        cks.append(_check("Backups", "ok", "Off in demo mode"))
+    elif not bk:
+        cks.append(_check("Backups", "warn", "No backup yet (runs each evening after the snapshots)"))
+    elif not bk.get("ok"):
+        cks.append(_check("Backups", "bad", "Last backup failed", bk.get("error", "")))
+    else:
+        age_h = (now - bk["time"]) / 3600
+        cks.append(_check("Backups", "ok" if age_h < 36 else "warn", f"Last backup {age_h:.0f} h ago to {bk['dest']}",
+                          f"{bk.get('files')} files, {bk.get('chainsCopied', 0)} new snapshot files copied"))
+    # disk
+    free = snp.disk_free(HERE)
+    if free >= 0:
+        cks.append(_check("Disk", "bad" if free < 1e9 else "warn" if free < 5e9 else "ok", f"{free / 1e9:.0f} GB free"))
+    # app process
+    sup = ops.read_json(LOG_DIR / "supervisor.json", {}) or {}
+    rs = [r for r in sup.get("restarts", []) if now - r["time"] < 86400]
+    proc = f"Running {int((now - BOOT) // 3600)} h {int((now - BOOT) % 3600 // 60)} min" + (" in the background (watchdog on)" if BACKGROUND else " (started with start.bat)")
+    cks.append(_check("App", "warn" if rs else "ok", proc + (f" · restarted {len(rs)}x in 24 h" if rs else ""),
+                      ("Last restart: " + rs[-1]["reason"]) if rs else ""))
+    if AWAKE.supported:
+        cks.append(_check("Keep awake", "ok", "On: the PC won't sleep during market hours" if AWAKE.on else "Standing by (only during market hours)"))
+    errs = ops.recent_errors()
+    cks.append(_check("Log", "warn" if errs >= 20 else "ok", f"{errs} error lines in the last 24 h", str(LOG_DIR)))
+    worst = "bad" if any(c["level"] == "bad" for c in cks) else "warn" if any(c["level"] == "warn" for c in cks) else "ok"
+    return {"level": worst, "checks": cks, "updated": datetime.now().strftime("%H:%M:%S"), "background": BACKGROUND,
+            "backupDir": str(ops.backup_dir(app_cfg(), HERE)), "logDir": str(LOG_DIR), "demo": DEMO}
+
+
+@app.route("/api/ping")
+def api_ping():
+    return jsonify({"ok": True, "t": time.time()})
+
+
+@app.route("/api/health")
+def api_health():
+    try:
+        return jsonify(health())
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"level": "bad", "checks": [_check("Health", "bad", f"Health check failed: {type(e).__name__}: {e}")]})
+
+
+@app.route("/api/ops/backup", methods=["POST"])
+def api_ops_backup():
+    if DEMO:
+        return jsonify({"ok": False, "error": "Backups are off in demo mode"})
+    return jsonify(run_backup_job())
+
+
+@app.route("/api/ops/stop", methods=["POST"])
+def api_ops_stop():
+    """Stop the background app (the watchdog then exits instead of restarting it). Local requests only."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"error": "local only"}), 403
+    (HERE / "stop.request").write_text(str(time.time()))
+    threading.Timer(0.5, lambda: os._exit(0)).start()
+    return jsonify({"stopping": True})
+
+
+def run_backup_job():
+    dest = ops.backup_dir(app_cfg(), HERE)
+    res = ops.run_backup(HERE, HIST_DIR, dest, extra_files=("watchlist.csv", "journal.json"))
+    ops_save(backup=res)
+    print(f"[backup] {'ok' if res.get('ok') else 'FAILED'}: {res.get('zip') or res.get('error')}")
+    return res
+
+
+# ---------------------------------------------------------------- background jobs
+class OpsJobs(threading.Thread):
+    """Every 30 s: keep-awake during market hours; after the close: chain snapshots, then the backup; every
+    30 min: score finished signals."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.last_resolve = 0.0
+
+    def want_awake(self):
+        if DEMO or not app_cfg().get("keep_awake", True):
+            return False
+        phase = session_phase()[0]
+        if phase in ("open", "mid", "last"):
+            return True
+        et = et_now()
+        return phase == "pre" and et.hour * 60 + et.minute >= 9 * 60 + 20      # 10 minutes before the open
+
+    def tick(self):
+        AWAKE.set(self.want_awake())
+        day = snapshot_due()
+        if day and (OPS.get("snapshot") or {}).get("day") != day:
+            run_snapshot_job(day)
+            resolve_signals()
+            self.last_resolve = time.time()
+        bk = OPS.get("backup") or {}
+        snap_done = day and (OPS.get("snapshot") or {}).get("day") == day
+        stale = not bk or time.time() - bk.get("time", 0) > 30 * 3600
+        if (snap_done and et_day_of(bk.get("time", 0)) != today_et()) or (stale and not OPS.get("snapshotRunning")):
+            run_backup_job()
+        if time.time() - self.last_resolve > 1800:
+            self.last_resolve = time.time()
+            resolve_signals()
+
+    def run(self):
+        time.sleep(20)
+        while True:
+            try:
+                if not DEMO:
+                    self.tick()
+            except Exception as e:  # noqa: BLE001
+                print("[ops] job failed:", type(e).__name__, e)
+            time.sleep(30)
+
+
+ops_jobs = None
+
+
+def port_busy(port) -> bool:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as so:
+        so.settimeout(1)
+        return so.connect_ex(("127.0.0.1", port)) == 0
+
+
+def make_client_background():
+    """Background start: never wait for keyboard input. Use the saved login; if there is none, open the
+    Schwab login page (the dashboard runs meanwhile and reconnects when you finish)."""
+    from schwab.auth import client_from_token_file
+    cfg = json.loads(CONFIG_PATH.read_text())
+    if TOKEN_PATH.exists():
+        return client_from_token_file(str(TOKEN_PATH), cfg["app_key"], cfg["app_secret"])
+    threading.Timer(5, lambda: start_relogin("first login", manual=True)).start()
+    return None
+
 
 def main():
-    global client, DEMO, streamer, opp_scanner
+    global client, DEMO, streamer, opp_scanner, ops_jobs, BACKGROUND
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="use saved sample data, no Schwab login")
     ap.add_argument("--port", type=int, default=8050)
     ap.add_argument("--phone", action="store_true", help="let your phone open the dashboard (home Wi-Fi or Tailscale), with an access code")
+    ap.add_argument("--background", action="store_true", help="run hidden under the watchdog (install-autostart.bat)")
     args = ap.parse_args()
+    BACKGROUND = args.background
+    url = f"http://127.0.0.1:{args.port}"
+    if port_busy(args.port):        # e.g. start.bat while the background copy runs: just open it
+        print(f"The dashboard is already running at {url} - opening it.")
+        if not BACKGROUND:
+            webbrowser.open(url)
+        return
+    if not args.demo:
+        ops.setup_logs(LOG_DIR)
     if args.phone:
         PHONE.enable(args.port)
     DEMO = args.demo
     if not DEMO:
-        client = make_client()
+        if not CONFIG_PATH.exists():
+            sys.exit("config.json not found. Copy config.example.json to config.json "
+                     "and put your Schwab app key and secret in it (see README).")
+        client = make_client_background() if BACKGROUND else make_client()
         cfg = json.loads(CONFIG_PATH.read_text())
         global FLOW_PER_SIDE, FLOW_EXPS
         FLOW_PER_SIDE = int(cfg.get("flow_strikes_each_side", FLOW_PER_SIDE))
@@ -2514,11 +3401,13 @@ def main():
         streamer.start()
     opp_scanner = OppScanner()
     opp_scanner.start()
-    url = f"http://127.0.0.1:{args.port}"
-    print(f"GEX dashboard running at {url}  (Ctrl+C to stop)")
+    ops_jobs = OpsJobs()
+    ops_jobs.start()
+    print(f"GEX dashboard running at {url}" + ("  (background)" if BACKGROUND else "  (Ctrl+C to stop)"))
     if PHONE.enabled:
         print(PHONE.banner())
-    threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    if not BACKGROUND:
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     app.run(host="0.0.0.0" if PHONE.enabled else "127.0.0.1", port=args.port, debug=False, threaded=True)
 
 

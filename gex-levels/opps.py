@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -36,12 +37,14 @@ YEARS = 5
 def parse_watchlist(text: str) -> list[str]:
     """thinkorswim export: a 'Symbol' column (possibly with a title line above it), or one ticker per line."""
     rows = list(csv.reader(io.StringIO(text)))
-    col, start = 0, 0
+    col, start = None, 0
     for i, r in enumerate(rows[:10]):
         cells = [c.strip().lower() for c in r]
         if "symbol" in cells:
             col, start = cells.index("symbol"), i + 1
             break
+    if col is None:                 # no 'Symbol' header: a plain list (lines, commas, spaces or tabs)
+        return parse_symbols(text)
     out, seen = [], set()
     for r in rows[start:]:
         if len(r) <= col:
@@ -55,6 +58,81 @@ def parse_watchlist(text: str) -> list[str]:
             seen.add(s)
             out.append(s)
     return out
+
+
+_HEADER_WORDS = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", "NAME", "STOCK", "STOCKS", "WATCHLIST"}
+
+
+def parse_symbols(text: str) -> list[str]:
+    """Symbols from anything typed or pasted: commas, spaces, tabs, new lines or semicolons (e.g. a column
+    copied from Excel), or a CSV export with a 'Symbol' column."""
+    if "\n" in text and "," in text and "symbol" in text.lower():
+        rows = parse_watchlist(text)          # a CSV with a header row
+        if rows:
+            return rows
+    out, seen = [], set()
+    for tok in re.split(r"[\s,;|]+", text):
+        s_ = tok.strip().strip('"').strip("'").upper().lstrip("$")
+        if not s_ or s_ in _HEADER_WORDS or s_.startswith("/") or not s_[0].isalnum() or len(s_) > 10:
+            continue
+        if not all(ch.isalnum() or ch in ".-/" for ch in s_):
+            continue
+        if s_ not in seen:
+            seen.add(s_)
+            out.append(s_)
+    return out
+
+
+def symbols_from_file(name: str, data: bytes) -> list[str]:
+    """.xlsx (first sheet: the 'Symbol'/'Ticker' column, else the first column with tickers), .csv or .txt."""
+    low = (name or "").lower()
+    if low.endswith(".xls"):
+        raise ValueError("Old .xls files can't be read: in Excel use File > Save As > .xlsx (or .csv) and load that.")
+    if low.endswith((".xlsx", ".xlsm")):
+        try:
+            from openpyxl import load_workbook
+        except ImportError as e:
+            raise ValueError("Excel support isn't installed yet: close the window and run start.bat once.") from e
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        sheets = [wb.active] + [w for w in wb.worksheets if w is not wb.active]
+        try:
+            for ws in sheets:                        # the open sheet first, then the others
+                syms = _sheet_symbols([[("" if c is None else str(c)).strip() for c in r]
+                                       for r in ws.iter_rows(max_row=5000, values_only=True)])
+                if syms:
+                    return syms
+        finally:
+            wb.close()
+        return []
+    text = data.decode("utf-8-sig", errors="replace")
+    return parse_symbols(text)
+
+
+def _sheet_symbols(rows: list[list[str]]) -> list[str]:
+    """Tickers from one sheet: the column under a 'Symbol'/'Ticker' header, else the column that looks most
+    like tickers (upper-case short words, not names or prices)."""
+    col = None
+    for i, r in enumerate(rows[:10]):            # a header cell names the column; read below it only
+        for j, c in enumerate(r):
+            if re.fullmatch(r"(STOCK |TICKER )?(SYMBOL|TICKER)S?", str(c).upper()):
+                col = j
+                break
+        if col is not None:
+            rows = rows[i + 1:]
+            break
+    if col is None:
+        width = max((len(r) for r in rows), default=0)
+        best = 0
+        for pat, flags in ((r"\$?[A-Z][A-Z0-9.\-/]{0,9}", 0), (r"\$?[A-Za-z][A-Za-z0-9.\-/]{0,9}", 0)):
+            for j in range(width):
+                n = sum(1 for r in rows if j < len(r) and re.fullmatch(pat, str(r[j] or ""), flags))
+                if n > best:
+                    best, col = n, j
+            if best:
+                break
+        if col is None:
+            return []
+    return parse_symbols("\n".join(r[col] for r in rows if col < len(r)))
 
 
 def find_watchlist(folder: Path, configured: str | None = None):
@@ -493,8 +571,8 @@ def pick_contract(rows, spot, call, dte_lo, dte_hi, dte_pref, delta_target, min_
             if spread > max(0.05, 0.08 * r["mid"]):
                 reasons.append("bid-ask spread too wide")
                 continue
-            if r["oi"] < min_oi:
-                reasons.append(f"open interest under {min_oi}")
+            if r["oi"] < min_oi and (r.get("vol") or 0) < min_oi:   # new short-dated contracts: today's volume counts
+                reasons.append(f"open interest and today's volume under {min_oi}")
                 continue
             if best is None or dd < best[0]:
                 best = (dd, {**r, "iv": iv, "bsDelta": round(d, 3)})

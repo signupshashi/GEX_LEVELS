@@ -274,6 +274,62 @@ def flatten_chain(chain: dict, max_days: int, now: datetime | None = None):
     return rows
 
 
+def clean_iv(strike, iv, exp_arr, spot):
+    """Replace junk implied vols with that expiration's at-the-money IV. Returns (iv, overall ATM IV)."""
+    iv = iv.copy()
+    valid = ~np.isnan(iv)
+    if valid.any():
+        near = valid & (np.abs(strike / spot - 1) < 0.02)
+        fallback = float(np.median(iv[near])) if near.any() else float(np.median(iv[valid]))
+    else:
+        fallback = 0.25
+    for e in np.unique(exp_arr):
+        m = exp_arr == e
+        atm = m & valid & (np.abs(strike / spot - 1) < 0.015)
+        e_atm = float(np.median(iv[atm])) if atm.any() else fallback
+        bad = m & (~valid | (iv < 0.4 * e_atm) | (iv > 3.0 * e_atm))
+        iv[bad] = e_atm
+    return iv, fallback
+
+
+def expiry_exposure(chain: dict, max_days: int = 35, now: datetime | None = None, gamma_source: str = "schwab"):
+    """Dealer dollar gamma ($M per 1% move, standard dealer assumption) per expiration, using the same gamma
+    and IV cleaning as compute(). Returns [{exp, dte, net, gross}] sorted by expiration; gross = sum of |exposure|
+    over contracts (calls and puts don't cancel), the measure of how much gamma sits in that expiration."""
+    spot = float(chain.get("underlyingPrice") or (chain.get("underlying") or {}).get("last") or 0)
+    rows = flatten_chain(chain, max_days, now)
+    if spot <= 0 or not rows:
+        return []
+    strike = np.array([r["strike"] for r in rows])
+    iv = np.array([r["iv"] for r in rows])
+    exp_arr = np.array([r["exp"] for r in rows])
+    iv, _ = clean_iv(strike, iv, exp_arr, spot)
+    t = np.array([r["t"] for r in rows])
+    qty = np.array([r["oi"] for r in rows]) * np.array([r["mult"] for r in rows])
+    sign = np.array([1.0 if r["side"] == "C" else -1.0 for r in rows])
+    model = _bs_gamma(spot, strike, iv, t)
+    bg = np.array([r["bgamma"] for r in rows])
+    if gamma_source == "schwab":
+        okg = ~np.isnan(bg) & (bg > 0) & (bg < 1)
+        gam = np.where(okg, bg, model)
+    else:
+        gam = model
+    dg = qty * gam * spot * spot * 0.01 / 1e6 * sign
+    dte = {}
+    for side_key in ("callExpDateMap", "putExpDateMap"):
+        for k in (chain.get(side_key) or {}):
+            e, _, d = k.partition(":")
+            try:
+                dte[e] = min(dte.get(e, 9999), int(float(d)))
+            except ValueError:
+                pass
+    out = []
+    for e in sorted(set(exp_arr.tolist())):
+        m = exp_arr == e
+        out.append({"exp": e, "dte": dte.get(e), "net": round(float(dg[m].sum()), 3), "gross": round(float(np.abs(dg[m]).sum()), 3)})
+    return out
+
+
 def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
             hot_ratio: float = 2.0, hot_min_vol: float = 5000,
             top_n: int = 6, now: datetime | None = None,
@@ -335,18 +391,7 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
     # Schwab sometimes reports junk IV (e.g. 0.09% on deep ITM, or huge values on
     # illiquid strikes). Junk IV near the money makes gamma explode, so anything
     # far from that expiration's at-the-money IV is replaced by the ATM IV.
-    valid = ~np.isnan(iv)
-    if valid.any():
-        near = valid & (np.abs(strike / spot - 1) < 0.02)
-        fallback = float(np.median(iv[near])) if near.any() else float(np.median(iv[valid]))
-    else:
-        fallback = 0.25
-    for e in np.unique(exp_arr):
-        m = exp_arr == e
-        atm = m & valid & (np.abs(strike / spot - 1) < 0.015)
-        e_atm = float(np.median(iv[atm])) if atm.any() else fallback
-        bad = m & (~valid | (iv < 0.4 * e_atm) | (iv > 3.0 * e_atm))
-        iv[bad] = e_atm
+    iv, fallback = clean_iv(strike, iv, exp_arr, spot)
 
     for r_, v_ in zip(rows, iv):
         r_["iv"] = float(v_)

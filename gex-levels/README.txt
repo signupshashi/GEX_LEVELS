@@ -47,8 +47,41 @@ STEP 4 - Connect it
 6. The dashboard opens at http://127.0.0.1:8050
 
 About once a week Schwab makes you log in again. start.bat opens the login page
-for you when that happens.
+for you when that happens. If the dashboard is already running when the login
+expires (or Schwab ends it early, e.g. "InvalidTokenError: token_invalid"), it
+opens the Schwab login page in your browser by itself: log in, approve, click
+Advanced -> Continue on the 127.0.0.1 warning, and it reconnects without a
+restart. About 12 hours before the 7 days are up, a banner offers "Log in now"
+so it never expires in the middle of the session. If you close the login page
+without finishing, use the banner's button (it won't reopen by itself for 30
+minutes).
 
+
+Use it on your phone (iPhone or Android)
+- The dashboard keeps running on your PC; the phone opens it in its browser.
+  Nothing is installed on the phone, and it stays read-only.
+- At home (same Wi-Fi):
+  1. Close the dashboard window, then double-click start-phone.bat instead of
+     start.bat.
+  2. If Windows asks about the firewall, tick "Private networks" only and
+     click Allow.
+  3. On the PC, click the "Phone" button at the top and scan the QR code with
+     the phone's camera. That link signs the phone in (one time).
+- Away from home: install Tailscale (free) on the PC and the phone and sign
+  in to both with the same account. Restart start-phone.bat; the Phone
+  button then shows a second QR code marked "Tailscale". It works from
+  anywhere, private and encrypted, with no router changes.
+- Every device other than the PC needs the access code once (8 wrong tries
+  lock that device for 15 minutes). Lost a phone or shared the code? Click
+  "Sign out all phones" in the Phone panel, or delete phone_access.json.
+- Add it to the home screen so it opens like an app:
+  iPhone: Safari > Share > Add to Home Screen (it asks for the code once).
+  Android: Chrome > menu > Add to Home screen.
+- Never forward the port on your router, and don't use it on public Wi-Fi
+  without Tailscale. The PC must stay on (set Windows sleep to "Never" while
+  the market is open).
+- The phone layout: Simple mode shows the price chips, the chart and the game
+  plan below it (scroll down). Tables in the Trade view scroll sideways.
 
 Chart features
 - Timeframes: 1m 5m 15m 30m 1h 4h D W M (1h/4h bars start at the 9:30 ET open,
@@ -106,6 +139,33 @@ Simple mode, game plan and live setups (new)
   stopped (if a bar touches both, it counts as stopped) or expired (90 min).
 - Everything is rules-based and an estimate, not advice. Orders stay in
   thinkorswim.
+
+Edge tracker and volatility check (Trade > Edge tab)
+- Scores every setup automatically so you can see which ones have actually
+  made money on your symbols:
+  * Each finished day, the levels the dashboard saved that morning are
+    replayed bar by bar with the same rules as the live setups (only bars
+    after the levels were saved count, so nothing later in the day leaks in).
+  * Setups the plan showed you live are saved with the real option quotes at
+    that moment, and scored three ways in dollars: a single option at the
+    money, a debit spread to the target, and a credit spread sold beyond the
+    stop (bought at the ask, sold at the bid, spread paid again to close; the
+    exit is estimated with the option's implied volatility; no commissions).
+- Result rule (same as the live setup cards): target or stop, whichever a
+  5-minute bar touches first (a bar touching both counts as stopped),
+  otherwise closed after 90 minutes or at the end of the session.
+- For each setup type: signals, win rate, average win and loss (in R, units
+  of risk), expectancy (average R per signal), a 90% range, the worst result,
+  and breakdowns by gamma regime, level stars, time of day and volatility.
+- Verdicts need at least 20 signals: Proven edge (whole 90% range above 0),
+  Losing (whole range below 0), otherwise positive / negative so far.
+  Losing setups lose their "Plan this" button on the plan.
+- Volatility check: implied volatility vs a forecast from the last 5, 10 and
+  20 days' moves. Rich (1.25x or more): spreads usually fit better than single
+  options. Cheap (0.85x or less): buying options is favored.
+- Files: history/edge_<SYMBOL>_<days>d.json. It replays up to 60 saved days;
+  days older than Schwab's 5-minute history are marked "no data". Days saved
+  before this version only kept the main levels and are marked approximate.
 
 Close estimate ("Close est." chip and pink/lilac dotted lines)
 - For the nearest expiration (0DTE on most days), from open interest only.
@@ -174,8 +234,52 @@ Export levels (thinkorswim / TradingView)
 Scanner
 - Click "Scanner" to rank a watchlist (edit the box, press Scan) by net GEX,
   regime, distance to flip/walls, expected move and where price sits inside
-  it. Click a row to open that symbol on the chart. Refreshes every 60s.
+  it. Click a row to open that symbol on the chart.
+- Adding symbols: type them separated by commas or spaces, paste a column
+  copied from Excel straight into the box, or click "Load list (.xlsx / .csv)"
+  and pick a file (Excel: the column headed Symbol or Ticker, otherwise the
+  column that looks like tickers; old .xls files: save as .xlsx first).
+- Up to 200 symbols. The list is remembered, so you only load the file once.
+  Each symbol is a full option chain from Schwab (limit: about 120 requests a
+  minute), so the first scan of a big list takes a couple of minutes and big
+  lists refresh less often: every 1 min up to 40 symbols, 3 min up to 100,
+  5 min above that. The chart and Trade views are never slowed by the scan.
+- Lists over 40 symbols use the selected "Next N days" window for the Event
+  and EM columns (one request per symbol) instead of the 45-day look.
 - Uses the "Next N days" setting from the top bar.
+- Columns (the "ⓘ How it's calculated" button lists every formula):
+    Net GEX $/1%: estimated dealer hedging per 1% move, $ millions. It already
+      is "GEX per 1% move"; nothing else is scaled on top of it.
+    % of daily $ vol: Net GEX / 20-session average daily dollar volume x 100.
+      The cross-symbol comparison (ETFs and stocks in the same units).
+      Indexes (SPX, NDX, RUT, XSP, VIX) have no share volume: n/a.
+      Market cap / float (Schwab fundamentals; ETFs: shares x price ~ AUM)
+      is in the Net GEX tooltip as basis points of cap.
+    vs own history: percentile vs the last 20 / 60 sessions THIS APP recorded
+      ("building n/20" until then; Schwab has no past open interest).
+    Δ since last session: change in Net GEX in two parts that add up:
+      "price" = today's positions re-priced from the last session's price;
+      "other" = everything else combined: new open interest, expired
+      contracts, time decay and IV changes. "Other" is NOT new dealer
+      positioning by itself; the data can't separate those effects.
+    0-2 DTE: share of gamma expiring within 2 days (of the next 35 days).
+      ⌛ on a wall: most of it expires in the first expiration.
+    📌 pin: big positive-gamma strike next to price, mostly expiring today or
+      tomorrow. A tendency, not a target.
+    ⇄ regime change: confirmed when a completed 5-minute bar closes beyond the
+      flip by the Flip buffer (default 0.25%). One alert per change, no repeat
+      within 30 minutes; works while the Scanner is open in market hours.
+- Points column / Top 10: unvalidated ranking points 0-100, NOT a
+  probability of winning and not backtested. Every name shows each factor's
+  points (size vs $ volume 25, distance to flip/walls 25, unusual vs own
+  history 15, change since last session 10, Net GEX $ 5, recent regime switch
+  10, pin 5, 0-2 DTE 5, fair liquidity -5); the total is their sum. Thin
+  options are left out of the Top 10. Events/earnings play no part in it.
+- Rank by: Top opportunities (ranking points), Net GEX in $,
+  vs daily $ volume, strongest positive / negative, largest change, vs
+  market cap. Column headers still sort too.
+- The first scan of a big list also loads 20 days of volume per symbol (kept
+  on disk, shared with Opportunities), so it takes a few minutes the first time.
 
 
 Trade view (click "Trade")
@@ -212,7 +316,8 @@ Live streaming, positions and flow (needs "Accounts and Trading Production")
 - Streaming is ON by default (set "streaming": false in config.json to turn
   it off). "LIVE" at the top right means it's working.
 - Everything here is read-only: the program never places, changes or
-  cancels orders.
+  cancels orders. The positions tab, the journal and the risk guard need this
+  product too.
 
 
 Trade view tabs added
@@ -222,12 +327,223 @@ Trade view tabs added
   chart (toggle "My positions"). Account numbers show only the last 4 digits.
 - (5) Flow: estimated premium bought vs sold by strike (calls bought + puts
   sold = bullish, puts bought + calls sold = bearish) and a list of large
-  trades, from Schwab's live option quotes for the nearest 2 expirations,
-  +/-12 strikes. Estimate: trades at/near the ask count as bought, at/near the
+  trades, from Schwab's live option quotes for the nearest 3 expirations,
+  +/-16 strikes (config.json: "flow_expirations", "flow_strikes_each_side"). Estimate: trades at/near the ask count as bought, at/near the
   bid as sold. It only covers what the dashboard saw since it started.
 - (6) Level log: each morning's first levels are saved, then checked against
   5-minute bars: touched or not, held or broke, and the bounce within 30
   minutes. Stats show hold rates per level type. Builds up day by day.
+
+
+Opportunities scanner ("Opportunities" button, top bar)
+- Scans your watchlist and lists the strongest option trades, ranked, each as:
+  SYMBOL - BUY CALL/PUT - strike - expiration - entry - targets 1 / 2 - stop -
+  estimated win probability - day trade or swing.
+- Your watchlist: "Load watchlist" takes the thinkorswim export (.csv) or an
+  Excel file (.xlsx). Or: in thinkorswim, open the watchlist's menu -> Export to file,
+  and save the .csv into this folder with "watchlist" in its name (e.g. the
+  default 2026-11-29-watchlist.csv). The newest such file is used; export again
+  any time and it's picked up on the next scan. (Or set "watchlist_file" in
+  config.json.) Schwab's API can't read thinkorswim watchlists directly.
+- Day-trade track record: built by this app from how price reacted at the GEX
+  levels on the days it ran (past option data can't be downloaded), so it is
+  empty on day one and grows every session for the liquid names the day scan
+  watches (no need to open anything). Until a setup has enough history, day
+  trades that pass the market-odds and option-value checks are listed under
+  "Untested day trades" (marked UNTESTED, no alerts); untick "untested day
+  trades" to hide them. Swing trades are backtested on 5 years of daily bars,
+  so they work from day one.
+- When nothing qualifies, the box under Top trades says which filters are
+  blocking how many candidates. Lowering the probability only helps when
+  "market odds" or "track record" is the reason.
+- Swing trades (2-10 days): five setups on the last completed daily bar, each
+  backtested on that stock's own ~5 years of daily bars with the same rules:
+    Pullback to the 20-day EMA in a trend, Breakout of the 20-day range on 1.5x
+    volume, Mean reversion (2-day RSI under 10 above the 200-day / over 90 below
+    it), Bollinger band re-entry, and Squeeze release. Calls and puts.
+  Entry = next open; stop and targets in ATRs (average daily range); stop is
+  checked first inside a bar; gaps fill at the open; time exit after the
+  holding period. A "win" = exiting at +0.3R or better.
+- Today's top movers (on by default, "+ today's top movers"): the day's top 10
+  gainers, losers and volume leaders of the S&P 500 and the Nasdaq Composite
+  (Schwab movers) are scanned too, up to 30 that aren't on your watchlist. They
+  are collected during the session and kept for the after-close scan (when
+  today's bar is complete). Trades on them are tagged "today's top gainer...".
+- Day trades: the dashboard's live GEX setups (bounce/rejection, breakout,
+  flip, squeeze) on the liquid names of your watchlist (up to 15: SPY, QQQ,
+  IWM, NVDA, TSLA, AAPL, AMD, META, MSFT, AMZN, GOOGL, AVGO, PLTR, MU, ...),
+  every 5 minutes during the session. Their track record comes from the Edge
+  tracker and builds up from the days the dashboard runs.
+- Contract: swing = expiration ~30 days out (14-50), delta ~0.65; day trade =
+  0-1 days, delta ~0.55. Only liquid contracts (open interest, spread at most
+  ~8% of the price, premium $0.30+). Entry = the mid price. Stop and targets =
+  the option re-priced (Black-Scholes, its own IV) at the stock's stop and
+  targets after the time it typically takes to get there, so time decay is in.
+- Estimated win probability = the LOWER of (1) the setup's track record on that
+  stock and (2) the market odds: the chance, from the option's implied
+  volatility, that the stock reaches Target 2 before the stop.
+- Filters (top of the view): minimum win probability (default 60%), minimum
+  past trades (20), minimum average result (+0.05R). Trades below them are
+  listed under "Watching" with the reason. You can set 80%, but expect very
+  few trades: buying calls/puts rarely wins that often, and the scanner won't
+  inflate the numbers. Ranked by expected profit per $1 risked on the option,
+  scaled by how much history backs it, with small bonuses for trading with the
+  market (SPY trend), options flow agreeing and high volume.
+- Warnings: against the market trend, and an event (earnings/news) priced into
+  the option before expiration (those don't qualify).
+- Schedule: at start-up, 9:45 am ET, hourly during the session, after the
+  close (16:10 ET); day trades every 5 minutes in the session. "Scan now" any
+  time. The first scan of the day downloads daily history for every symbol
+  (about 2 minutes for ~200 symbols); later scans reuse it.
+- Alerts: a sound and a pop-up on the page when a new trade qualifies (once per
+  trade), and optionally a Windows notification ("Enable desktop alerts").
+  They work while the dashboard page is open, even in a background tab.
+- The scanner keeps its own record: every qualifying swing pick is saved and
+  scored after its holding period (history\opps_log.json).
+- It never places orders. Estimates, not guarantees.
+
+Futures levels ("Futures" button, Pro mode)
+- Today's GEX levels in futures prices: SPX and SPY levels on /ES, NDX and QQQ levels
+  on /NQ. The same prices work on /MES and /MNQ (same index, smaller contract).
+- Index options (SPX, NDX) are converted with the basis (futures price minus index
+  price, in points); ETF options (SPY, QQQ) with the ratio (futures / ETF). Rounded
+  to the 0.25 tick.
+- The cash index is only priced during regular hours, so the offset is measured then
+  and saved (history\futures_offsets.json). Pre-market and overnight the last saved
+  offset is used and its time is shown; the very first time, before any regular
+  session has been seen, the live offset is used and marked approximate.
+- "Copy thinkorswim" / "Copy TradingView" give a level script for the futures chart.
+- Needs futures quotes on your Schwab account (if thinkorswim shows /ES prices, it works).
+
+Daily risk guard (the "Risk" chip in the top bar)
+- Click it to turn it on and set a maximum daily loss ($), a maximum number of trades
+  per day, and when to warn (default 80% of a limit).
+- Day P/L = your accounts' net liquidation value now minus at the start of the day,
+  so trades you already closed count. Deposits/withdrawals made today also move it.
+- Trades are counted from the journal (each new opening order = one trade).
+- Amber near a limit, red with a banner and a sound when one is hit. It only warns:
+  it never places, changes or blocks orders. Settings: history\risk.json.
+
+Trade journal (Trade > (8) Journal)
+- Reads your filled trades from Schwab (read-only, the last 60 days the first time,
+  then new ones at most once a minute) and pairs them into round trips per contract,
+  first-in-first-out. P/L includes commissions and fees.
+- For each trade, the conditions at entry: gamma regime and distance to the flip and
+  walls (from the GEX history the dashboard saved that minute), the dashboard setup
+  that fired just before it in the same direction, and IV rich / cheap.
+  These only exist for times the dashboard was running.
+- Rule checks: no setup, bought options while IV was rich, sold while cheap,
+  breakout trades in positive gamma, fades in negative gamma, opened after the daily
+  loss limit or over the trade limit, 0DTE opened in the last 30 minutes.
+- Stats: P/L, win rate and per-trade result overall, when you followed your rules vs
+  broke one, and by regime, flip side, setup, time of day, IV, position type and
+  underlying. Type a note on any trade (saved in history\journal_notes.json).
+- Fills are saved in history\journal_fills.json, so the context is kept for good.
+
+Dealer greeks (Trade > (9) Dealer greeks)
+- Charm: the dealers' hedge buying/selling from time passing alone (price and IV
+  unchanged), until today's close (or the next close after hours). Biggest on
+  expiration day. 0DTE is measured to 30 minutes before the close.
+- Vanna: the dealers' hedge buying/selling if implied volatility falls 1 point
+  (reverse the sign for a 1-point rise). Explains "vanna rallies" after events.
+- Gamma roll-off: how much of the gamma expires with the nearest expiration, by
+  Friday, and by the next monthly / quarterly OPEX, plus where the call wall, put wall
+  and flip would be once the nearest expiration is gone.
+- By expiration and by strike. Same dealer model and expirations window as the chart.
+  $ millions, + = dealers buy. Black-Scholes with each contract's IV.
+
+IV skew (Trade > (10) IV skew)
+- Skew: 25-delta put IV minus 25-delta call IV for the expiration nearest 30 days.
+- At-the-money IV and the expected move per expiration; term structure shape
+  (normal / flat / inverted).
+- Charts: the IV smile (nearest and ~30-day expirations) and the term structure.
+- One reading is saved each trading day after 10:00 ET (history\iv_history.json);
+  after 5+ days the cards say how today compares with them.
+
+
+Run in the background (starts with Windows, restarts itself)
+- One time: run start.bat once and log in to Schwab, close it, then run
+  install-autostart.bat. From then on the dashboard starts hidden every time
+  you log in to Windows. Open it with open-dashboard.bat or a bookmark to
+  http://127.0.0.1:8050 (closing the browser tab doesn't stop it).
+- A watchdog (supervisor.py) restarts it within a minute if it crashes, and
+  if it stops answering for 3 minutes. It won't start a second copy: running
+  start.bat while the background copy runs just opens the page.
+- stop-background.bat stops it cleanly (the watchdog exits too).
+  start-background.bat starts it again without logging off.
+  remove-autostart.bat undoes all of this.
+- Keep awake: during US market hours on trading days it asks Windows not to
+  sleep (the screen can still turn off). It can't stop you putting the PC to
+  sleep or closing a laptop lid. Turn off with "keep_awake": false in
+  config.json. If the PC is off, nothing runs.
+- Schwab login: every 7 days Schwab needs a fresh login. The Health chip
+  warns a day ahead; the login page opens in your browser by itself.
+
+Health (the "Health" chip next to Risk)
+- Green = all fine. Amber / red = something needs a look; a red problem also
+  shows a banner. Click it for: Schwab connection, login expiry, live stream,
+  Opportunities scans, chain snapshots (flags a missed day), backups, disk
+  space, restarts in the last 24 h, keep-awake, errors in the log.
+- Logs: logs/app-YYYY-MM-DD.log, everything the app prints, 30 days kept.
+
+Backups
+- Every evening after the snapshots (and whenever the last one is over 30 h
+  old) it zips the app's records - signals, GEX history, journal, level log,
+  regime state, settings, watchlist - into <backup folder>/daily (30 kept)
+  and copies new chain snapshots into <backup folder>/chains.
+- Default folder: backups\ inside the app folder. Better: another drive or a
+  synced folder, e.g. in config.json:  "backup_dir": "C:\\Users\\you\\OneDrive\\gex-backup"
+- config.json and schwab_token.json are NOT backed up (they hold your keys).
+  "Back up now" in the Health panel runs one at once.
+- To restore: unzip a daily zip into the app folder (it holds the history
+  folder), and copy the chains folder back into history\chains.
+
+Daily option-chain snapshots (your own options history)
+- 15 minutes after each close (also on half days) it saves the full option
+  chain - every contract to 60 days out: open interest, volume, bid/ask, IV,
+  greeks - for SPY, QQQ, IWM, SPX, your Scanner list, your Opportunities
+  watchlist and whatever you hold (up to 250 symbols), in
+  history\chains\<SYMBOL>\<date>.json.gz (about 20-30 bytes per contract;
+  roughly 5-10 MB a day for 200 symbols).
+- Schwab has no past chains or open interest, so a day the app wasn't
+  running after the close can't be filled in later (Health flags it).
+- Open interest in a snapshot is what Schwab showed that day (the previous
+  close's, updated each morning); prices and IV are from after the close.
+- Used now to price option exits in the Track record; the data is there for
+  backtesting GEX setups later.
+
+Track record ("Track record" button, top bar)
+- Every signal is recorded the moment it appears in market hours, with the
+  price and option quote then, and scored after the session it depends on:
+    Scanner Top 10: did price reach the nearest level (within 0.05%) by the end
+      of the next session, and did it hold (no 5-minute close over 0.10%
+      through it)? Split by ranking points (0-39 / 40-59 / 60+), by level type,
+      and next-day range vs the expected move for positive vs negative gamma.
+      This is the test of whether the ranking points mean anything.
+    Regime switches: did the new regime last to the close; range after it.
+    Pins: closed within 0.20% of the strike on expiration?
+    Opportunities trades (incl. untested day trades): R on the stock (swing:
+      the backtest's own rules; day: half at T1, rest at T2, stop or close)
+      and an estimated option return (entry at the ask shown; exit at that
+      day's snapshot when the exit is at a close, else Black-Scholes at the
+      signal's IV, marked "model").
+- Rates come with a 95% range; under 30 cases they're marked "too few to
+  judge". Give it weeks. "Download CSV" exports every signal for Excel.
+- Scoring runs every 30 minutes and after the close (or "Score finished
+  signals now"). Off in demo mode.
+
+Portfolio risk (Trade view, tab 11)
+- All accounts together: beta-weighted delta (in SPY shares), gamma ($ change
+  in delta per 1% move), theta per day, vega per vol point.
+- Stress test: P/L for SPY -10% to +10% x implied vol -10 to +10 points, now
+  or one day later. Each option is re-priced with Black-Scholes; shares move
+  1:1. "SPY move x beta" uses each stock's 60-day beta vs SPY (1.0 when there
+  isn't enough history - marked *); "same %" moves everything the same.
+- Limits (warnings only, nothing is blocked): worst stress-test loss,
+  beta-weighted delta, share of the worst loss in one name, short gamma.
+  When on, they also show on the Risk chip.
+- Missing data is listed under "Data notes" (an option without IV gets 30%
+  and is named; a position without a price is left out and named).
 
 
 Events and IV
@@ -287,8 +603,30 @@ Files
   trade.py             option-chain data for the Trade view
   accounts.py          read-only positions, P/L and greeks
   flow.py              option-flow estimate from the live quote stream
+  dealer.py            flow-adjusted dealer positioning (Dealers: flow)
   levellog.py          daily level hold/break log
+  plan.py              game plan, key-level stars and live setups
+  edge.py              edge tracker and volatility check
+  phone.py             phone access (start-phone.bat)
+  futures.py           GEX levels in /ES and /NQ prices
+  journal.py           trade journal from your Schwab fills
+  risk.py              daily risk guard
+  static/extras.js     Futures, risk chip, Journal / Dealer greeks / IV skew tabs
+  opps.py              Opportunities scanner (setups, backtests, contracts, odds)
+  static/opps.js       Opportunities view and new-trade alerts
   static/trade.js      Trade view (planner, spreads, chain, decay)
+  static/plan.js, edge.js, indicators.js, phone.js   other parts of the page
+  scanplus.py          Scanner: size vs volume, history, concentration, pins, ranking
+  snapshots.py         daily option-chain snapshots
+  tracker.py           signal tracking and scoring (Track record)
+  portfolio.py         portfolio stress tests and limits
+  ops.py               logs, keep-awake, backups
+  supervisor.py        background watchdog
+  static/pro.js        Track record view, Portfolio risk tab, Health chip
+  install-autostart.bat / remove-autostart.bat   start with Windows (or not)
+  start-background.bat / stop-background.bat / open-dashboard.bat
+  logs\               log files (created automatically)
+  backups\            default backup folder (created automatically)
   exports\             saved level scripts (created automatically)
   history\             saved history (created automatically)
   static/index.html    the page

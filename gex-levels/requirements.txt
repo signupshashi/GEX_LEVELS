@@ -3,3 +3,4 @@ flask>=3.0
 numpy>=1.26
 tzdata>=2024.1
 qrcode>=7.4
+openpyxl>=3.1
