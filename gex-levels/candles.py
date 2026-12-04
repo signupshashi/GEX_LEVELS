@@ -72,6 +72,27 @@ def is_ext(epoch_s, closes=None):
     return _session(_et(epoch_s * 1000), closes) != "reg"
 
 
+def clean_candles(raw):
+    """Drop bad prints before anything is computed from them: non-numeric or non-positive prices, a high/low
+    that doesn't contain the open/close, an impossible range (a low under 10% / high over 10x the close, e.g. a 0.01 print), and duplicate
+    timestamps (the last copy wins). Returns the candles sorted by time."""
+    out = {}
+    for c in raw or []:
+        try:
+            t = int(c["datetime"])
+            o, h, lo, cl = (float(c[k]) for k in ("open", "high", "low", "close"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(x) and x > 0 for x in (o, h, lo, cl)):
+            continue
+        if h < max(o, cl) * (1 - 1e-9) or lo > min(o, cl) * (1 + 1e-9):
+            continue
+        if lo < 0.1 * cl or h > 10.0 * cl:       # e.g. a 0.01 print on a $400 stock (real crash days stay)
+            continue
+        out[t] = c
+    return [out[t] for t in sorted(out)]
+
+
 def _bar(c):
     return {"time": int(c["datetime"] // 1000), "open": c["open"], "high": c["high"],
             "low": c["low"], "close": c["close"], "volume": c.get("volume", 0)}
@@ -184,7 +205,7 @@ def fetch(client, sym, tf, ext=False, closes=None):
         try:
             r = call(sym, **kwargs)
             r.raise_for_status()
-            raw = r.json().get("candles", []) or []
+            raw = clean_candles(r.json().get("candles", []) or [])
         except Exception as e:  # noqa: BLE001 - keep trying shorter windows
             last_err, raw = e, []
         if raw or d <= 5:
@@ -222,7 +243,7 @@ def prev_day(client, sym):
     r = client.get_price_history_every_day(sym, start_datetime=now - timedelta(days=10))
     r.raise_for_status()
     today = (datetime.now(ET) if ET else datetime.now()).date()
-    days = [c for c in r.json().get("candles", []) if _et(c["datetime"]).date() < today]
+    days = [c for c in clean_candles(r.json().get("candles", [])) if _et(c["datetime"]).date() < today]
     return {"pdh": days[-1]["high"], "pdl": days[-1]["low"]} if days else {}
 
 

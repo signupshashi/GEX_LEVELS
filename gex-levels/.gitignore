@@ -1,27 +1,43 @@
-# --- secrets: never commit these ---
+# ---- Secrets: never commit these ----
 config.json
 schwab_token.json
 *token*.json
-phone_access.json
+!tests/**/*token*.json
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+phone_access.json
 
-# --- your personal data (watchlists, history, journal, settings) ---
+# ---- Personal data written at runtime (positions, paper trades, OI snapshots, logs) ----
 history/
 logs/
 backups/
 exports/
-watchlist*.csv
-*.xlsx
-journal.json
-opp_settings.json
 last_chain_*.json
+watchlist.csv
+journal.json
 stop.request
-*.tmp
+*.log
+*.db
+*.sqlite
+*.sqlite3
 
-# --- Python / tools ---
+# ---- Test / tool output ----
+tests/results/
+ui_out/
+tools/validation/
+.pytest_cache/
+
+# ---- Python / editor / OS junk ----
+__pycache__/
+*.py[cod]
 .venv/
 venv/
-__pycache__/
-*.pyc
-.ruff_cache/
-.pytest_cache/
+node_modules/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

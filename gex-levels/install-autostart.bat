@@ -16,11 +16,14 @@ set "STARTUP=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
 set "VBS=%STARTUP%\GEX Levels.vbs"
 > "%VBS%" echo Set sh = CreateObject("WScript.Shell")
 >> "%VBS%" echo sh.CurrentDirectory = "%APPDIR%"
->> "%VBS%" echo sh.Run """%APPDIR%.venv\Scripts\pythonw.exe"" ""%APPDIR%supervisor.py""", 0, False
+>> "%VBS%" echo sh.Run """%APPDIR%.venv\Scripts\pythonw.exe"" ""%APPDIR%supervisor.py"" %*", 0, False
 if not exist "%VBS%" goto failed
 echo.
 echo Installed. The dashboard now starts by itself, hidden, when you log in to Windows.
+if "%~1"=="--phone" echo Phone access is on: phones can open it (see the Phone button). The PC stays awake.
 echo Starting it now in the background...
+powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -Method POST -TimeoutSec 5 http://127.0.0.1:8050/api/ops/stop | Out-Null; 'Stopped the copy that was running.' } catch { }"
+timeout /t 5 /nobreak >nul
 wscript "%VBS%"
 timeout /t 10 /nobreak >nul
 start "" http://127.0.0.1:8050

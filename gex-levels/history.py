@@ -37,7 +37,10 @@ class History:
         self._mem = {}   # path -> list of records
 
     def _path(self, symbol, days, day=None):
-        return self.dir / f"{symbol}_{(day or _today()).isoformat()}_{days}d.jsonl"
+        # "Next expiration" (days <= 1) has its own file name: it used to include tomorrow's expiration
+        # too, so older 1-day files hold a different measure and must not be mixed in
+        win = "next1d" if int(days) <= 1 else f"{days}d"
+        return self.dir / f"{symbol}_{(day or _today()).isoformat()}_{win}.jsonl"
 
     def _load(self, path):
         if path not in self._mem:

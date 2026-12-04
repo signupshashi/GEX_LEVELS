@@ -128,7 +128,18 @@ class FlowBook:
 
     def today_by_contract(self):
         with self.lock:
+            if self.day != _today():      # no option update yet today: yesterday's totals are not today's flow
+                return {}
             return {s: {"buy": a["buy"], "sell": a["sell"]} for s, a in self.agg.items()}
+
+    def detail_by_contract(self):
+        """Copy of today's per-contract totals with premiums and the direction-quality counters (dealer model).
+        Empty until the first option update of a new day (the totals still in memory are yesterday's, and the
+        flow-adjusted book already counts those once the overnight open interest arrives)."""
+        with self.lock:
+            if self.day != _today():
+                return {}
+            return {s: dict(a) for s, a in self.agg.items()}
 
     def on_message(self, msg):
         """Handler for schwab-py add_level_one_option_handler."""
@@ -155,6 +166,11 @@ class FlowBook:
                 st["ask"] = float(f["ASK_PRICE"])
             if f.get("LAST_PRICE") is not None:
                 st["last"] = float(f["LAST_PRICE"])
+            if f.get("LAST_SIZE") is not None:      # Schwab streams only changed fields: keep the last one seen
+                try:
+                    st["lsize"] = float(f["LAST_SIZE"])
+                except (TypeError, ValueError):
+                    pass
             vol = f.get("TOTAL_VOLUME")
             if vol is None:
                 return
@@ -173,6 +189,15 @@ class FlowBook:
             a = self.agg.setdefault(sym, {"buy": 0, "sell": 0, "neutral": 0, "buyPrem": 0.0, "sellPrem": 0.0, "neutralPrem": 0.0})
             a[side] += dq
             a[side + "Prem"] += prem
+            # how clear the side is (the dealer model's confidence score): classified by the tick test because the
+            # quote lagged, and volume that arrived as several trades in one update (all given the last price's side)
+            if basis == "tick":
+                a["tickVol"] = a.get("tickVol", 0) + dq
+            ls = st.get("lsize")
+            if ls is not None and ls > 0:
+                a["sizedVol"] = a.get("sizedVol", 0) + dq
+                if dq > ls + 1e-9:
+                    a["multiVol"] = a.get("multiVol", 0) + dq
             if prem >= self.big_premium or dq >= self.big_qty:
                 self.big.append({"t": now or time.time(), "sym": sym, "side": side, "qty": dq, "price": px, "premium": prem,
                                  "bid": bid, "ask": ask, "basis": basis})

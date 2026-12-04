@@ -1,64 +1,77 @@
 # GEX Levels
 
-A local, read-only options dashboard for Schwab / thinkorswim data: dealer gamma exposure (GEX) levels on a live
-chart, a multi-symbol GEX scanner with a transparent ranking, an Opportunities scanner with backtested setups,
-portfolio risk and stress tests, and a track record that scores every signal against what actually happened.
+A local dashboard that pulls option chains from the Schwab Market Data API and shows
+dealer gamma exposure (GEX) levels, a trade desk, a stocks desk and an estimated
+dealer positioning model in your browser at `http://127.0.0.1:8050`.
 
-It runs on your own PC and shows itself in your browser at `http://127.0.0.1:8050`.
-**It never places orders**: order entry stays in thinkorswim.
+It runs entirely on your own machine. It never places orders.
 
-> Not financial advice. GEX is an estimate built on assumptions about who holds which side of each option,
-> and every number here is a model output, not a prediction or a guarantee.
+> Not financial advice. Picks, sizing and the dealer model are estimates; the app
+> labels every number as DATA, CALC or MODEL. Paper trade first.
 
-## Features
-- **Chart**: candles with the top GEX levels, call / put walls, gamma flip, expected-move bands, VWAP and indicators.
-- **Heatmap**: GEX by strike and expiration.
-- **Scanner** (up to 200 symbols, load from Excel / CSV): Net GEX in $ per 1% move and as a % of average daily
-  dollar volume, comparison with the symbol's own history, day-over-day change (price move vs everything else),
-  0-2 DTE gamma concentration, pin risk, confirmed regime-change alerts, and a Top 10 with a per-factor
-  breakdown of its ranking points (an unvalidated ranking, not a probability).
-- **Opportunities**: swing and day setups backtested on 5 years of daily bars, a specific contract, entry,
-  stop and targets, alerts.
-- **Trade view**: trade planner, spread builder, option chain, positions, flow, level log, edge, journal,
-  dealer greeks, IV skew, **portfolio risk** (beta-weighted greeks, stress grid, limits).
-- **Track record**: every signal recorded in market hours and scored afterwards, with 95% ranges.
-- **Daily option-chain snapshots**: your own options history, saved after each close.
-- **Runs reliably**: optional start with Windows, watchdog restarts, keep-awake in market hours, health
-  checks, log files and nightly backups.
+## Requirements
 
-Full user guide: [README.txt](README.txt).
+- Python 3.11+
+- A Schwab developer app (free, approval takes 1-3 days) for live data.
+  The demo mode needs no account.
 
-## Quick start (Windows)
-1. Install Python 3.11+ from python.org (tick "Add python.exe to PATH").
-2. Try it with sample data, no login: double-click `start-demo.bat`.
-3. Create a Schwab developer app (developer.schwab.com), callback URL `https://127.0.0.1:8182`.
-4. Copy `config.example.json` to `config.json` and put your app key and secret in it.
-5. Double-click `start.bat` and log in to Schwab once.
-6. Optional: `install-autostart.bat` to run it hidden at every Windows login.
+## Quick start (demo, no login)
 
-## Keep your keys and data out of git
-`.gitignore` already excludes them. Never commit:
-- `config.json` (your Schwab app key and secret) and `schwab_token.json` (your login)
-- `history/`, `logs/`, `backups/`, `journal.json`, `watchlist*.csv` (your trading data)
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python server.py --demo
+```
+
+Then open http://127.0.0.1:8050. On Windows you can double-click `start-demo.bat` instead.
+
+## Live data (Schwab)
+
+1. At developer.schwab.com create an app with **Market Data Production**
+   (add Accounts and Trading if offered) and callback URL `https://127.0.0.1:8182`.
+2. Copy `config.example.json` to `config.json` and paste your App Key and Secret.
+   `config.json` is git-ignored, so your keys stay local.
+3. Run `python server.py` (or `start.bat`). A Schwab login opens; approve it and
+   click through the expected certificate warning for `127.0.0.1:8182`.
+   The login token is saved to `schwab_token.json` (also git-ignored).
+
+Schwab asks you to log in again about once a week; the dashboard prompts you.
+
+Full user guide (phone access, autostart, backups, every panel): see `README.txt`.
+
+## Files that stay on your machine
+
+These are created at runtime and listed in `.gitignore`. Do not commit them:
+
+| File / folder | Contains |
+|---|---|
+| `config.json` | Schwab App Key and Secret |
+| `schwab_token.json` | Schwab OAuth access/refresh token |
+| `phone_access.json` | Phone access code |
+| `history/` | OI snapshots, paper trades, journal, dealer recordings |
+| `logs/`, `exports/`, `backups/` | Logs, CSV exports, backups |
+| `watchlist.csv`, `journal.json` | Your watchlist and journal |
 
 ## Tests
-Run against a mock Schwab client, no login or market data needed:
-```
+
+```bash
 pip install -r requirements-dev.txt
-python tests/run_all.py --quick     # unit tests, seconds
-python tests/run_all.py             # everything incl. end-to-end, a few minutes
+python -m pytest tests
 ```
 
-## Layout
-| Path | What |
-|---|---|
-| `server.py` | web server, Schwab connection, all endpoints and background jobs |
-| `gex.py` | GEX math (exposure, walls, flip, profile, expected moves) |
-| `scanplus.py` | scanner analytics and ranking |
-| `opps.py` | Opportunities engine (setups, backtests, contracts, odds) |
-| `tracker.py`, `snapshots.py`, `portfolio.py`, `ops.py`, `supervisor.py` | track record, chain snapshots, portfolio risk, logs / backups / keep-awake, watchdog |
-| `static/` | the web page |
-| `tests/` | test suites and the mock Schwab client |
+UI flows (need Node and the demo server on port 8050):
+`node tests/ui/clickthrough.js`, `node tests/ui/rail.js`, `node tests/ui/desk_flow.js`,
+`node tests/ui/stocks_flow.js`, `node tests/ui/dealer_flow.js`.
 
-## License
-MIT, see [LICENSE](LICENSE). Third-party code and trademarks: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Check live data during market hours: `python tools/validate_live.py --symbols SPY,QQQ`.
+
+## Project layout
+
+- `server.py` – Flask app and Schwab client
+- `gex.py`, `dealer.py`, `positioning.py` – GEX and dealer positioning math
+- `desk.py`, `trade.py`, `manage.py` – trade desk, tickets, position management
+- `stocks.py`, `stocks_api.py` – stocks desk
+- `static/` – front end (vanilla JS, TradingView Lightweight Charts)
+- `research/` – backtests and their results
+- `tests/` – pytest suite and sample market data

@@ -24,6 +24,24 @@ LOG_KIND = {"callwall": "wall", "putwall": "wall", "flip": "flip", "gex": "gex",
             "pdh": "pd", "pdl": "pd"}
 
 
+
+def gamma_positive(r):
+    """Dealer-gamma regime at the current price. The gamma profile at spot is the direct answer (the profile can
+    cross zero more than once, so 'spot above the nearest flip' can be wrong); then spot vs flip; then net GEX."""
+    spot, prof = r.get("spot"), r.get("profile") or []
+    if spot and len(prof) >= 2:
+        xs = [p["price"] for p in prof]
+        if xs[0] <= spot <= xs[-1]:
+            for a, b in zip(prof, prof[1:]):
+                if a["price"] <= spot <= b["price"]:
+                    w = (spot - a["price"]) / ((b["price"] - a["price"]) or 1)
+                    v = a["gex"] + w * (b["gex"] - a["gex"])
+                    if v != 0:
+                        return v > 0
+                    break
+    flip = r.get("flip")
+    return (spot >= flip) if flip else (r.get("netGEX", 0) >= 0)
+
 def fm(v):
     """$M with sign, e.g. +$145M / -$8.2M."""
     a = abs(v)
@@ -234,7 +252,7 @@ def game_plan(r, bars5, phase, today, ll_stats=None, setups=None, mins_to_close=
     zones = build_zones(r, vwap, ll_stats, phase, today)
 
     flip = r.get("flip")
-    pos = (spot >= flip) if flip else (r.get("netGEX", 0) >= 0)
+    pos = gamma_positive(r)
     near_flip = bool(flip) and abs(spot - flip) / spot < 0.0015
     regime = {"positive": pos, "name": "Positive gamma" if pos else "Negative gamma",
               "text": ("Dealers' hedging tends to dampen moves: ranges, mean reversion, levels hold more often."
@@ -450,7 +468,7 @@ def detect_setups(r, bars5, zones, phase, today=None):
         return []
     spot = r["spot"]
     flip = r.get("flip")
-    pos = (spot >= flip) if flip else (r.get("netGEX", 0) >= 0)
+    pos = gamma_positive(r)
     a = atr(bars5, 14) or spot * 0.001
     buf = max(0.0015 * spot, 0.5 * a)
     b, pb = sb[-1], sb[-2]

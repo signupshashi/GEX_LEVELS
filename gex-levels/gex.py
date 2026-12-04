@@ -6,6 +6,8 @@ and put gamma counts -. Values are dollar gamma per 1% move, in $ millions.
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+
 import math
 from datetime import datetime, timezone
 
@@ -15,10 +17,14 @@ SQRT2PI = math.sqrt(2 * math.pi)
 MIN_T = 15 * 60 / (365 * 86400)  # floor: 15 minutes
 
 
-def _bs_gamma(s, k, iv, t):
-    """Black-Scholes gamma, vectorised. s may be scalar or array."""
+def _d1(s, k, iv, t, r=RISK_FREE_RATE):
+    return (np.log(s / k) + (r + 0.5 * iv * iv) * t) / (iv * np.sqrt(t))
+
+
+def _bs_gamma(s, k, iv, t, r=RISK_FREE_RATE):
+    """Black-Scholes gamma (no dividends), vectorised. s may be scalar or array."""
     st = iv * np.sqrt(t)
-    d1 = (np.log(s / k) + 0.5 * iv * iv * t) / st
+    d1 = _d1(s, k, iv, t, r)
     return np.exp(-0.5 * d1 * d1) / (SQRT2PI * s * st)
 
 
@@ -26,18 +32,17 @@ def _ncdf(x):
     return 0.5 * (1.0 + np.vectorize(math.erf)(np.asarray(x, dtype=float) / math.sqrt(2.0)))
 
 
-def _bs_delta(s, k, iv, t, is_call):
-    """Black-Scholes delta (no rates/dividends), vectorised."""
-    st = iv * np.sqrt(t)
-    d1 = (np.log(s / k) + 0.5 * iv * iv * t) / st
+def _bs_delta(s, k, iv, t, is_call, r=RISK_FREE_RATE):
+    """Black-Scholes delta (no dividends), vectorised."""
+    d1 = _d1(s, k, iv, t, r)
     nd = _ncdf(d1)
     return np.where(is_call, nd, nd - 1.0)
 
 
-def _bs_vanna(s, k, iv, t):
+def _bs_vanna(s, k, iv, t, r=RISK_FREE_RATE):
     """d(delta)/d(vol), vol as a decimal (same for calls and puts)."""
     st = iv * np.sqrt(t)
-    d1 = (np.log(s / k) + 0.5 * iv * iv * t) / st
+    d1 = _d1(s, k, iv, t, r)
     d2 = d1 - st
     return -np.exp(-0.5 * d1 * d1) / SQRT2PI * d2 / iv
 
@@ -194,7 +199,7 @@ def max_pain_from_chain(chain, exp, spot):
                     [r["oi"] for r in rows], [r["mult"] for r in rows], spot)
 
 
-def close_estimate(strike, is_call, oi, mult, exp_arr, dg_oi, rows, spot):
+def close_estimate(strike, is_call, oi, mult, exp_arr, dg_oi, rows, spot, today=None):
     """Where the nearest expiration may settle, two classic ways (open interest only, no volume):
     - max pain: the price where all of that expiration's options are worth the least in total
       (option buyers lose the most / option sellers keep the most)
@@ -209,7 +214,7 @@ def close_estimate(strike, is_call, oi, mult, exp_arr, dg_oi, rows, spot):
         return None
     mp, mp_val, spot_val = max_pain(k, c, q, mu, spot)
     # remaining move for this expiration: ATM straddle (falls back to the model move)
-    em = expected_moves([r for r in rows if r["exp"] == e0], spot, datetime.now().date()).get("daily") or {}
+    em = expected_moves([r for r in rows if r["exp"] == e0], spot, today or datetime.now().date()).get("daily") or {}
     move = float(em.get("move") or 0.005 * spot)
     move = max(move, 0.002 * spot)
     lo, hi = spot - move, spot + move
@@ -268,28 +273,163 @@ def flatten_chain(chain: dict, max_days: int, now: datetime | None = None):
                         "iv": iv,
                         "t": _years_to_expiry(c, now),
                         "mult": float(c.get("multiplier") or 100),
-                        "bgamma": _num(c.get("gamma")),
+                        "bgamma": _num(c.get("gamma")), "bdelta": _num(c.get("delta")),
                         "mid": _mid(c),
                     })
     return rows
 
 
-def clean_iv(strike, iv, exp_arr, spot):
-    """Replace junk implied vols with that expiration's at-the-money IV. Returns (iv, overall ATM IV)."""
+def next_expiration_only(rows):
+    """"Next expiration" = exactly one expiration: the nearest one still trading. A 1-day window
+    would otherwise also take tomorrow's (e.g. Dec 02 + Dec 03 on the morning of Dec 02), and
+    after today's close the nearest live one is tomorrow's."""
+    exps = sorted({r["exp"] for r in rows})
+    live = [e for e in exps if max(r["t"] for r in rows if r["exp"] == e) > MIN_T * 1.01]
+    pick = (live or exps)[0]
+    return [r for r in rows if r["exp"] == pick]
+
+
+def _bs_price_nr(s, k, iv, t, is_call, r=RISK_FREE_RATE):
+    """Black-Scholes price (the same model and rate as the gamma), vectorised. Puts by put-call parity."""
+    st = iv * np.sqrt(t)
+    d1 = _d1(s, k, iv, t, r)
+    d2 = d1 - st
+    nd = lambda x: 0.5 * (1.0 + _erf(x / math.sqrt(2.0)))        # noqa: E731
+    disc = k * np.exp(-r * t)
+    call = s * nd(d1) - disc * nd(d2)
+    return np.where(is_call, call, call - s + disc)
+
+
+_erf = np.vectorize(math.erf)
+
+
+def implied_vol(price, s, k, t, is_call):
+    """Implied vol from option prices by bisection, vectorised. NaN where the price can't be matched
+    (no price, below intrinsic, expired)."""
+    price, k, t = (np.asarray(x, dtype=float) for x in (price, k, t))
+    is_call = np.asarray(is_call, dtype=bool)
+    disc = k * np.exp(-RISK_FREE_RATE * np.maximum(t, 0.0))   # no-arbitrage bounds at the same rate as the model
+    intrinsic = np.where(is_call, np.maximum(0.0, s - disc), np.maximum(0.0, disc - s))
+    ok = (price > 0) & (t > 0) & (price > intrinsic + 1e-6) & (price < np.where(is_call, s, disc))
+    out = np.full(price.shape, np.nan)
+    if not ok.any():
+        return out
+    p, kk, tt, cc = price[ok], k[ok], t[ok], is_call[ok]
+    lo, hi = np.full(p.shape, 0.005), np.full(p.shape, 5.0)
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        v = _bs_price_nr(s, kk, mid, tt, cc)
+        high = v > p
+        hi = np.where(high, mid, hi)
+        lo = np.where(high, lo, mid)
+    res = (lo + hi) / 2
+    good = (res > 0.01) & (res < 4.9)
+    out[np.where(ok)[0][good]] = res[good]
+    return out
+
+
+def clean_iv(strike, iv, exp_arr, spot, mid=None, is_call=None, t=None):
+    """Implied vols for every contract. Missing Schwab IV is backed out of the option's bid/ask mid; whatever is
+    still missing or junk gets that expiration's at-the-money IV. Returns (iv, ATM IV or None, quality), where
+    quality says how much was real. If no contract has a real IV at all, 25% is used to keep the math running
+    and quality['defaulted'] is True - callers must not present flip / regime / ATM IV as real then."""
     iv = iv.copy()
+    n = len(iv)
+    schwab = ~np.isnan(iv)
+    implied = np.zeros(n, dtype=bool)
+    if mid is not None and is_call is not None and t is not None and (~schwab).any():
+        miss = ~schwab
+        tt, cc, mm = np.asarray(t, dtype=float), np.asarray(is_call, dtype=bool), np.asarray(mid, dtype=float)
+        # out-of-the-money options carry the vol information (in-the-money prices are mostly intrinsic value)
+        otm = np.where(cc, strike >= spot, strike <= spot)
+        use = miss & otm
+        got = implied_vol(mm[use], spot, strike[use], tt[use], cc[use])
+        idx = np.where(use)[0]
+        okv = ~np.isnan(got)
+        if okv.any():
+            # keep it only where 1 vol point moves the price by at least a cent (penny-priced wings say nothing)
+            sig, kk, t_ = got[okv], strike[idx[okv]], tt[idx[okv]]
+            d1 = _d1(spot, kk, sig, t_)
+            vega_pt = spot * np.exp(-0.5 * d1 * d1) / SQRT2PI * np.sqrt(t_) * 0.01
+            keep = vega_pt >= 0.01
+            sel = idx[okv][keep]
+            iv[sel] = sig[keep]
+            implied[sel] = True
+        # in-the-money contracts with no IV: the out-of-the-money one at the same strike and expiration
+        key = {}
+        for i in np.where(implied | schwab)[0]:
+            if otm[i]:
+                key[(exp_arr[i], float(strike[i]))] = iv[i]
+        for i in np.where(miss & ~otm)[0]:
+            v = key.get((exp_arr[i], float(strike[i])))
+            if v is not None and v == v:
+                iv[i] = v
+                implied[i] = True
+    real_mask = ~np.isnan(iv)
+    # gaps: follow that expiration's smile. Inside the range of real strikes: straight lines between them.
+    # Outside it (the wings, where prices are pennies): a smile curve (quadratic in log-moneyness) fitted to the
+    # real points, so the put skew keeps rising instead of going flat; capped at 3x / floored at 0.5x ATM.
+    for e in np.unique(exp_arr):
+        m = exp_arr == e
+        have = m & real_mask
+        gap = m & ~real_mask
+        if not gap.any() or have.sum() < 2:
+            continue
+        ks, vs = strike[have], iv[have]
+        o = np.argsort(ks)
+        ks, vs = ks[o], vs[o]
+        inside = gap & (strike >= ks[0]) & (strike <= ks[-1])
+        iv[inside] = np.interp(strike[inside], ks, vs)
+        outside = gap & ~inside
+        if outside.any():
+            fill = np.interp(strike[outside], ks, vs)               # flat ends
+            x = np.log(ks / spot)
+            if len(ks) >= 5 and x.min() < 0 < x.max():
+                a2, a1, a0 = np.polyfit(x, vs, 2)
+                if a2 >= 0:                                          # a smile, not a frown
+                    xo = np.log(strike[outside] / spot)
+                    atm_v = a0
+                    fill = np.clip(a2 * xo * xo + a1 * xo + a0, 0.5 * atm_v, 3.0 * atm_v)
+            iv[outside] = fill
+    # IVs confirmed by the option's own price: an out-of-the-money contract with a real two-sided price whose IV
+    # agrees with the IV backed out of that price. Short-dated wings legitimately trade at several times the ATM
+    # IV (0DTE puts at 3-5x are normal); those must not be flattened to the ATM IV below (that erases their gamma
+    # and moves the flip). Junk prints don't agree with their own price, so they are still replaced.
+    confirmed = np.zeros(n, dtype=bool)
+    if mid is not None and is_call is not None and t is not None:
+        tt, cc, mm = np.asarray(t, dtype=float), np.asarray(is_call, dtype=bool), np.asarray(mid, dtype=float)
+        otm_ = np.where(cc, strike >= spot, strike <= spot)
+        use = otm_ & ~np.isnan(iv) & (mm > 0)
+        if use.any():
+            idx = np.where(use)[0]
+            got = implied_vol(mm[use], spot, strike[use], tt[use], cc[use])
+            okv = ~np.isnan(got)
+            if okv.any():
+                g_, k_, t_ = got[okv], strike[idx[okv]], tt[idx[okv]]
+                d1 = _d1(spot, k_, g_, t_)
+                vega_pt = spot * np.exp(-0.5 * d1 * d1) / SQRT2PI * np.sqrt(t_) * 0.01
+                agree = (np.abs(g_ - iv[idx[okv]]) <= 0.15 * g_) & (vega_pt >= 0.005)
+                confirmed[idx[okv][agree]] = True
     valid = ~np.isnan(iv)
-    if valid.any():
-        near = valid & (np.abs(strike / spot - 1) < 0.02)
-        fallback = float(np.median(iv[near])) if near.any() else float(np.median(iv[valid]))
+    near_mask = np.abs(strike / spot - 1) < 0.02
+    if real_mask.any():
+        near = real_mask & near_mask
+        fallback = float(np.median(iv[near])) if near.any() else float(np.median(iv[real_mask]))
     else:
         fallback = 0.25
     for e in np.unique(exp_arr):
         m = exp_arr == e
         atm = m & valid & (np.abs(strike / spot - 1) < 0.015)
         e_atm = float(np.median(iv[atm])) if atm.any() else fallback
-        bad = m & (~valid | (iv < 0.4 * e_atm) | (iv > 3.0 * e_atm))
+        bad = m & (~valid | (((iv < 0.4 * e_atm) | (iv > 3.0 * e_atm)) & ~confirmed))
         iv[bad] = e_atm
-    return iv, fallback
+    w = np.abs(strike / spot - 1) < 0.10          # the strikes that drive the levels
+    real = (schwab | implied) & w
+    quality = {"contracts": int(n), "schwab": int(schwab.sum()), "implied": int(implied.sum()),
+               "filled": int(n - (schwab | implied).sum()),
+               "nearReal": round(float(real.sum()) / max(1, int(w.sum())), 3) if w.any() else 0.0,
+               "defaulted": not real_mask.any()}
+    return iv, (None if quality["defaulted"] else fallback), quality
 
 
 def expiry_exposure(chain: dict, max_days: int = 35, now: datetime | None = None, gamma_source: str = "schwab"):
@@ -303,8 +443,8 @@ def expiry_exposure(chain: dict, max_days: int = 35, now: datetime | None = None
     strike = np.array([r["strike"] for r in rows])
     iv = np.array([r["iv"] for r in rows])
     exp_arr = np.array([r["exp"] for r in rows])
-    iv, _ = clean_iv(strike, iv, exp_arr, spot)
     t = np.array([r["t"] for r in rows])
+    iv, _, _ = clean_iv(strike, iv, exp_arr, spot, [r["mid"] for r in rows], [r["side"] == "C" for r in rows], t)
     qty = np.array([r["oi"] for r in rows]) * np.array([r["mult"] for r in rows])
     sign = np.array([1.0 if r["side"] == "C" else -1.0 for r in rows])
     model = _bs_gamma(spot, strike, iv, t)
@@ -351,6 +491,7 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
             rows = [r for r in allr if r["exp"] == first]
     if not rows:
         raise ValueError("No contracts in the selected expiration window")
+    rows = next_expiration_only(rows) if max_days <= 1 else rows
 
     strike = np.array([r["strike"] for r in rows])
     vol = np.array([r["vol"] for r in rows])
@@ -391,12 +532,15 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
     # Schwab sometimes reports junk IV (e.g. 0.09% on deep ITM, or huge values on
     # illiquid strikes). Junk IV near the money makes gamma explode, so anything
     # far from that expiration's at-the-money IV is replaced by the ATM IV.
-    iv, fallback = clean_iv(strike, iv, exp_arr, spot)
+    iv, fallback, ivq = clean_iv(strike, iv, exp_arr, spot, [r["mid"] for r in rows], [r["side"] == "C" for r in rows],
+                                 [r["t"] for r in rows])
+    if fallback is None:
+        fallback = 0.25                 # keeps the math running; flagged below and never shown as real
 
     for r_, v_ in zip(rows, iv):
         r_["iv"] = float(v_)
-    term = term_structure(rows, spot)
-    events = detect_events(term, spot)
+    term = term_structure(rows, spot) if not ivq["defaulted"] else []     # no fake 25% term structure
+    events = detect_events(term, spot) if term else []
 
     def dollar_gamma(s):
         """$M of hedging per 1% move, per contract row, at price s."""
@@ -433,7 +577,7 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
     net_total = float(dg.sum())
     close_est = close_estimate(strike, is_call, oi_raw, mult, exp_arr,
                                dg if dealer is not None else dg * np.where(oi > 0, oi_raw / np.where(oi > 0, oi, 1), 0),
-                               rows, spot)
+                               rows, spot, (now or datetime.now(timezone.utc)).astimezone().date())
 
     # ---- heatmap: net GEX by strike x expiration ----
     exps_sorted = sorted(np.unique(exp_arr).tolist())
@@ -467,8 +611,16 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
     exps = sorted({r["exp"] for r in rows})
     greeks = dealer_greeks(spot, strike, iv, t, mult, is_call, qty * sgn, dg, exp_arr, grid, range_pct, sgn, qty,
                            now or datetime.now(timezone.utc), charm_until)
+    data_warning = None
+    if ivq["defaulted"]:
+        flip = None
+        data_warning = ("Schwab sent no usable implied volatility for this chain and none could be worked out from "
+                        "option prices: the gamma flip and ATM IV can't be computed. Walls use Schwab's gamma where given.")
+    elif ivq["nearReal"] < 0.5:
+        data_warning = (f"Only {ivq['nearReal'] * 100:.0f}% of contracts near the money have a real implied vol "
+                        "(from Schwab or their prices); the rest are estimated, so the flip is less reliable.")
     if flip is None:
-        regime_note = "flip outside range"
+        regime_note = "flip outside range" if not ivq["defaulted"] else "flip unavailable (no implied vol)"
     else:
         regime_note = "above flip" if spot >= flip else "below flip"
 
@@ -484,7 +636,9 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
         "byStrike": by_strike,
         "profile": [{"price": round(float(g), 2), "gex": round(float(v), 1)} for g, v in zip(grid, profile)],
         "expirations": exps,
-        "atmIV": round(fallback * 100, 1),
+        "atmIV": None if ivq["defaulted"] else round(fallback * 100, 1),
+        "ivQuality": ivq,
+        "dataWarning": data_warning,
         "closeEst": close_est,
         "gammaSource": gamma_source,
         "dealerModel": "flow" if dealer is not None else "standard",
@@ -492,7 +646,8 @@ def compute(chain: dict, max_days: int = 30, range_pct: float = 0.06,
         "volWeight": vol_weight,
         "term": [{"exp": x["exp"], "iv": round(x["iv"], 4), "t": round(x["t"], 6)} for x in term],
         "events": events,
-        "em": expected_moves(rows, spot, (now or datetime.now(timezone.utc)).astimezone().date()),
+        "em": {k: v for k, v in expected_moves(rows, spot, (now or datetime.now(timezone.utc)).astimezone().date()).items()
+               if not ivq["defaulted"] or v.get("method") == "straddle"},      # straddle prices are real; a 25% model isn't
         "prevClose": (lambda v: None if v != v else v)(_num((chain.get("underlying") or {}).get("close"))),
         "heatmap": {"expirations": exps_sorted, "rows": heat},
         "contracts": len(rows),

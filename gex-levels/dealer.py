@@ -46,7 +46,8 @@ def step(entry: dict, new_oi: float, bought: float | None, sold: float | None) -
     d = new_oi - oi0
     info = {"dOI": d, "bought": bought or 0, "sold": sold or 0, "openL": 0.0, "openS": 0.0, "closed": 0.0, "flow": bought is not None}
     if d > 0:
-        if bought is not None and (bought + sold) > 0:
+        if bought is not None and (bought + (sold or 0)) > 0:
+            sold = sold or 0
             net = max(-d, min(d, bought - sold))
             rest = (d - abs(net)) / 2
             oL, oS = max(net, 0) + rest, max(-net, 0) + rest

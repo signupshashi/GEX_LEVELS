@@ -17,6 +17,9 @@ Pipeline (each step is a pure function here; server.py supplies the data):
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+import evidence as ev  # noqa: E402
+
 import csv
 import io
 import re
@@ -398,11 +401,12 @@ def backtest(bars: list[dict], years: int = YEARS) -> dict:
                 continue
             R, j, how = res
             busy[k] = j
-            trades.setdefault(k, []).append((float(R), how, i))
+            trades.setdefault(k, []).append((float(R), how, i, j - i))
     out = {}
     for k, ts in trades.items():
         out[k] = stats([t[0] for t in ts])
         out[k]["recent"] = stats([t[0] for t in ts if t[2] >= n - 252])["n"]
+        out[k]["outcomes"] = [(round(t[0], 4), int(t[3])) for t in ts]     # (R, trading days held) for the option EV
     return out
 
 
@@ -416,7 +420,8 @@ def stats(Rs: list[float]) -> dict:
     p = len(wins) / n
     z = 1.2816   # 80% two-sided -> 90% one-sided lower bound
     wil = (p + z * z / (2 * n) - z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n)
-    return {"n": n, "win": round(p, 4), "exp": round(sum(Rs) / n, 3),
+    sm = ev.summarize(Rs)
+    return {"n": n, "win": round(p, 4), "exp": round(sum(Rs) / n, 3), "se": sm.get("se"), "t": round(sm["t"], 2) if sm.get("t") is not None and math.isfinite(sm["t"]) else None,
             "avgWin": round(sum(pos) / len(pos), 3) if pos else None,
             "avgLoss": round(sum(neg) / len(neg), 3) if neg else None,
             "pf": round(sum(pos) / -sum(neg), 2) if neg and sum(neg) < 0 else None,
@@ -460,7 +465,7 @@ def ncdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def bs_price(s, k, t, iv, call, r=0.04):
+def bs_price(s, k, t, iv, call, r=RISK_FREE_RATE):
     if t <= 0 or iv <= 0:
         return max(0.0, s - k) if call else max(0.0, k - s)
     st = iv * math.sqrt(t)
@@ -471,7 +476,7 @@ def bs_price(s, k, t, iv, call, r=0.04):
     return k * math.exp(-r * t) * ncdf(-d2) - s * ncdf(-d1)
 
 
-def bs_delta(s, k, t, iv, call, r=0.04):
+def bs_delta(s, k, t, iv, call, r=RISK_FREE_RATE):
     if t <= 0 or iv <= 0:
         return (1.0 if s > k else 0.0) if call else (-1.0 if s < k else 0.0)
     d1 = (math.log(s / k) + (r + 0.5 * iv * iv) * t) / (iv * math.sqrt(t))
@@ -487,9 +492,10 @@ def tick(p, sym=""):
     return round(p, 2)
 
 
-def market_odds(s, tgt, stop, iv, days, seed=7, paths=4000, steps_per_day=13):
+def market_odds(s, tgt, stop, iv, days, seed=7, paths=4000, steps_per_day=13, detail=False):
     """Chance the price reaches the target before the stop within `days` trading days (or ends at +0.3R or
-    better), for a driftless random walk with the option's implied volatility (30-minute steps)."""
+    better), for a driftless random walk with the option's implied volatility (30-minute steps).
+    detail=True: {"p": that chance, "pTarget": target first, "pStop": stop first, "pNeither", "endNeither": [end prices]}."""
     if iv <= 0 or days <= 0:
         return None
     long_ = tgt > s
@@ -510,7 +516,11 @@ def market_odds(s, tgt, stop, iv, days, seed=7, paths=4000, steps_per_day=13):
     win = ft < fs
     neither = (ft == big) & (fs == big)
     endR = ((p[:, -1] - s) if long_ else (s - p[:, -1])) / risk
+    p_t, p_s = float((ft < fs).mean()), float((fs < ft).mean())
     win = win | (neither & (endR >= WIN_R))
+    if detail:
+        return {"p": round(float(win.mean()), 4), "pTarget": round(p_t, 4), "pStop": round(p_s, 4),
+                "pNeither": round(float(neither.mean()), 4), "endNeither": p[neither, -1]}
     return round(float(win.mean()), 4)
 
 
@@ -542,7 +552,8 @@ def chain_rows(chain: dict, now: datetime | None = None) -> list[dict]:
                                 "bid": bid, "ask": ask, "mid": (bid + ask) / 2 if bid > 0 and ask > 0 else None,
                                 "iv": iv, "t": t, "dte": int(c.get("daysToExpiration") or 0),
                                 "oi": int(c.get("openInterest") or 0), "vol": int(c.get("totalVolume") or 0),
-                                "delta": c.get("delta"), "mult": float(c.get("multiplier") or 100)})
+                                "delta": c.get("delta"), "mult": float(c.get("multiplier") or 100),
+                                "qt": c.get("quoteTimeInLong")})
     return out
 
 
@@ -601,6 +612,64 @@ def option_plan(c, spot, call, stop_u, t1_u, t2_u, years_stop, years_t1, years_t
     return {"entry": entry, "stop": stop, "t1": t1, "t2": t2}
 
 
+OPT_COMMISSION = 0.65      # $ per contract per side (Schwab's standard options commission)
+
+
+def _exit_bid(value, entry_mid, entry_half):
+    """Selling price at exit: the model value minus a half-spread the same share of the price as at entry."""
+    half = max(0.005, entry_half * (value / entry_mid)) if entry_mid > 0 else entry_half
+    return max(0.0, value - half)
+
+
+def option_ev(c, spot, call, risk_u, outcomes=None, model=None, days_hold=None):
+    """Expected P/L of BUYING this option (at the ask) and selling it (at the bid), commissions both ways,
+    in $ per contract and per $1 risked. This is the check that an underlying edge survives the option's
+    spread, time decay and costs.
+      outcomes: [(R, trading days held)] from the stock's own backtest -> each past trade is replayed on this
+                contract (underlying exit = entry +/- R x risk, after that many days of decay).
+      model:    market_odds(detail=True) -> target-first / stop-first / neither paths of the IV random walk.
+    Returns {"ev$", "evPerRisk", "n", "basis"} or None."""
+    k, t, iv, mult = c["strike"], c["t"], c["iv"], c.get("mult") or 100.0
+    bid, ask = c["bid"], c["ask"]
+    mid = c["mid"]
+    if not (mid and ask > 0 and iv > 0):
+        return None
+    half = max(0.0, (ask - bid) / 2)
+    adj = mid - bs_price(spot, k, t, iv, call)
+    cost_in = ask + OPT_COMMISSION / mult
+    sign = 1 if call else -1
+
+    def value(u, dt_years):
+        tl = max(t - dt_years, 1e-6)
+        return max(0.0, bs_price(u, k, tl, iv, call) + adj * tl / t)
+
+    pnls = []
+    basis = None
+    if outcomes:
+        basis = "your backtest trades replayed on this option"
+        for R, d in outcomes:
+            u = spot + sign * R * risk_u
+            pnls.append(_exit_bid(value(u, years(d)), mid, half) - OPT_COMMISSION / mult - cost_in)
+    elif model and days_hold:
+        basis = "market model (no history): driftless random walk at the option's IV"
+        n = 4000
+        tgt_px = _exit_bid(value(spot + sign * 2.0 * risk_u, years(days_hold) / 2), mid, half)
+        stp_px = _exit_bid(value(spot - sign * risk_u, years(days_hold) / 2), mid, half)
+        pt, ps = model["pTarget"], model["pStop"]
+        ends = model.get("endNeither")
+        e_neither = (float(np.mean([_exit_bid(value(float(u), years(days_hold)), mid, half) for u in ends[:400]]))
+                     if ends is not None and len(ends) else mid)
+        pnl = pt * tgt_px + ps * stp_px + (1 - pt - ps) * e_neither - OPT_COMMISSION / mult - cost_in
+        pnls = [pnl] * n
+    if not pnls:
+        return None
+    stop_val = _exit_bid(value(spot - sign * risk_u, 0.0), mid, half) - OPT_COMMISSION / mult
+    risk_opt = max(cost_in - stop_val, 0.01)
+    ev = float(np.mean(pnls))
+    return {"ev$": round(ev * mult, 2), "evPerRisk": round(ev / risk_opt, 3), "n": len(outcomes or []),
+            "basis": basis, "entryAsk": round(ask, 2), "commission": OPT_COMMISSION}
+
+
 def flow_read(rows, call):
     """Today's option volume: calls vs puts, and contracts trading above their open interest."""
     cv = sum(r["vol"] for r in rows if r["side"] == "C")
@@ -616,13 +685,15 @@ def flow_read(rows, call):
             "unusualPuts": up, "agrees": agree}
 
 
-def score(p, plan, n, exp_r, aligned, flow_agree, rel_vol, confluence):
-    """Expected profit per $1 risked on the option (win probability p, win = Target 2, loss = stop),
-    scaled by how much history backs it, plus small bonuses for agreeing signals."""
+def score(p, plan, n, exp_r, aligned, flow_agree, rel_vol, confluence, ev_override=None):
+    """Expected profit per $1 risked on the option, scaled by how much history backs it, plus small bonuses for
+    agreeing signals. ev_override: the option EV from option_ev() (bought at the ask, sold at the bid,
+    commissions, decay). Without it the old shortcut is used (p x Target-2 gain - (1-p) x stop loss), which
+    overstates the value whenever p counts wins smaller than Target 2."""
     gain, loss = plan["t2"] - plan["entry"], plan["entry"] - plan["stop"]
     if loss <= 0:
         return None, None
-    ev = (p * gain - (1 - p) * loss) / loss
+    ev = ev_override if ev_override is not None else (p * gain - (1 - p) * loss) / loss
     conf = min(1.0, n / 50.0) if n else 0.3
     bonus = (0.05 if aligned else -0.05 if aligned is False else 0) + (0.05 if flow_agree else 0) \
         + (0.03 if rel_vol and rel_vol >= 1.5 else 0) + 0.05 * max(0, confluence - 1) + (0.03 if (exp_r or 0) > 0.2 else 0)

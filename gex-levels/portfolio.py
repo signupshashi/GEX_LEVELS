@@ -9,6 +9,8 @@ against SPY; 1.0 when unknown, and flagged). Same-% mode: every underlying moves
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+
 import json
 import math
 import threading
@@ -17,7 +19,7 @@ from pathlib import Path
 
 SPOT_MOVES = [-10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10]
 IV_MOVES = [-10, -5, 0, 5, 10]          # implied vol points
-RATE = 0.04
+RATE = RISK_FREE_RATE
 DEFAULT_IV = 30.0
 INDEX_BETA1 = {"SPY", "SPX", "XSP", "SPXW", "VOO", "IVV", "$SPX"}
 

@@ -6,6 +6,8 @@ page can price trades and you can paste the symbol into thinkorswim.
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -239,18 +241,20 @@ def demo_prices(chain: dict, now) -> dict:
                     t = max((dt - now).total_seconds() / (365 * 86400), 1e-4)
                     iv = 0.30 + 0.9 * abs(k / spot - 1) + (0.06 if side == "P" else 0)  # simple smile
                     st = iv * math.sqrt(t)
-                    d1 = (math.log(spot / k) + 0.5 * iv * iv * t) / st
+                    d1 = (math.log(spot / k) + (RISK_FREE_RATE + 0.5 * iv * iv) * t) / st
                     d2 = d1 - st
+                    disc = k * math.exp(-RISK_FREE_RATE * t)
                     if side == "C":
-                        price, delta = spot * ncdf(d1) - k * ncdf(d2), ncdf(d1)
+                        price, delta = spot * ncdf(d1) - disc * ncdf(d2), ncdf(d1)
                     else:
-                        price, delta = k * ncdf(-d2) - spot * ncdf(-d1), ncdf(d1) - 1
+                        price, delta = disc * ncdf(-d2) - spot * ncdf(-d1), ncdf(d1) - 1
                     pdf = math.exp(-d1 * d1 / 2) / math.sqrt(2 * math.pi)
                     spread = max(0.01, round(0.01 + 0.012 * price, 2))
                     c.update({
                         "bid": round(max(0.0, price - spread / 2), 2), "ask": round(price + spread / 2, 2),
                         "mark": round(price, 2), "volatility": round(iv * 100, 2), "delta": round(delta, 3),
-                        "gamma": round(pdf / (spot * st), 4), "theta": round(-spot * pdf * iv / (2 * math.sqrt(t)) / 365, 3),
+                        "gamma": round(pdf / (spot * st), 4), "theta": round((-spot * pdf * iv / (2 * math.sqrt(t))
+                                         - RISK_FREE_RATE * disc * (ncdf(d2) if side == "C" else -ncdf(-d2))) / 365, 3),
                         "vega": round(spot * pdf * math.sqrt(t) / 100, 3),
                         "symbol": f"QQQ   {exp_key[2:4]}{exp_key[5:7]}{exp_key[8:10]}{side}{int(k * 1000):08d}",
                     })

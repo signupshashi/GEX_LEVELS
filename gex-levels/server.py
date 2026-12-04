@@ -32,10 +32,12 @@ import accounts as acct
 import flow as flw
 import levellog as lvl
 import edge as edg
+import evidence as ev
 import futures as fut
 import journal as jrn
 import risk as rsk
 import opps as opp
+import tokenguard as tg
 from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 import gex
@@ -153,6 +155,43 @@ def drop_expired(data: dict) -> dict:
     return out
 
 
+STALE_QUOTE_SECONDS = 5 * 60     # in the session, an underlying quote older than this is stale
+
+
+def data_status(chain: dict, in_session: bool | None = None, now: float | None = None) -> dict:
+    """How trustworthy the price data behind a result is: 'live', 'delayed' (Schwab marks the quote delayed, e.g.
+    no real-time agreement), 'stale' (quote older than 5 minutes during the session), 'closed' (outside the
+    session, the last session's quote is expected) or 'demo'. Shown on the page; signals are not generated from
+    stale data."""
+    if DEMO:
+        return {"state": "demo", "quoteAgeSec": None, "delayed": False, "quoteTime": None}
+    now = now or time.time()
+    und = chain.get("underlying") or {}
+    delayed = bool(chain.get("isDelayed") or und.get("delayed"))
+    qt = und.get("quoteTime") or und.get("tradeTime")
+    age = None
+    try:
+        if qt:
+            age = max(0.0, now - float(qt) / 1000.0)
+    except (TypeError, ValueError):
+        age = None
+    if in_session is None:
+        try:
+            in_session = session_phase()[0] in ("open", "mid", "last")
+        except Exception:  # noqa: BLE001
+            in_session = False
+    if delayed:
+        state = "delayed"
+    elif in_session and age is not None and age > STALE_QUOTE_SECONDS:
+        state = "stale"
+    elif not in_session:
+        state = "closed"
+    else:
+        state = "live"
+    return {"state": state, "quoteAgeSec": round(age) if age is not None else None, "delayed": delayed,
+            "quoteTime": datetime.fromtimestamp(float(qt) / 1000).strftime("%H:%M:%S") if qt else None}
+
+
 def fetch_chain(symbol: str, max_days: int, strike_count: int) -> dict:
     key = (symbol, max_days, strike_count)
     hit = _chain_cache.get(key)
@@ -171,7 +210,29 @@ _chain_calls_lock = threading.Lock()
 _scan_ctx = threading.local()
 
 
+_rate_until = [0.0]          # Schwab answered 429 (too many requests): nobody calls it again before this time
+
+
+class RateLimited(Exception):
+    pass
+
+
+def rate_limited_for() -> float:
+    return max(0.0, _rate_until[0] - time.monotonic())
+
+
+def note_rate_limit(seconds=30.0):
+    """Schwab said 429: pause every caller (scanner, charts, snapshots) instead of retrying into the limit."""
+    _rate_until[0] = max(_rate_until[0], time.monotonic() + seconds)
+
+
 def _chain_rate_gate():
+    wait = rate_limited_for()
+    if wait > 0:
+        if getattr(_scan_ctx, "on", False):        # background work just waits its turn
+            time.sleep(min(wait, 30))
+        else:                                       # the page gets the last good data, marked stale, at once
+            raise RateLimited(f"Schwab rate limit (429 Too Many Requests): paused for {wait:.0f} s")
     while True:
         with _chain_calls_lock:
             now = time.monotonic()        # not the wall clock: immune to clock changes
@@ -199,6 +260,8 @@ def _fetch_chain(symbol: str, max_days: int, strike_count: int) -> dict:
     )
     r.raise_for_status()
     data = r.json()
+    if not isinstance(data, dict) or str(data.get("status", "SUCCESS")).upper() == "FAILED":
+        raise ValueError(f"Schwab returned no option chain for {symbol} (unknown symbol or no listed options)")
     API_HEALTH["ok"] = time.time()
     if not getattr(_scan_ctx, "on", False):     # charts only: the scanner / snapshots would leave hundreds of files
         path = HERE / f"last_chain_{symbol}.json"
@@ -285,7 +348,8 @@ class Streamer(threading.Thread):
                 text = f"{type(e).__name__}: {e}"
                 if is_token_error(text):
                     start_relogin("live stream: " + text[:100])
-                    self.message = "Schwab login expired: log in on the page that opened, the stream reconnects by itself."
+                    self.message = ("Schwab turned down the live stream login; checking the login. "
+                                    "The stream reconnects by itself.")
                 elif any(x in text for x in ("401", "403", "Forbidden", "userPreference", "AssertionError")):
                     self.message = ("Schwab refused the live stream. Add the 'Accounts and Trading "
                                     "Production' product to your Schwab app to enable it.")
@@ -335,7 +399,7 @@ class DemoStreamer(threading.Thread):
                 buy = rnd.random() < (0.58 if c["putCall"] == "CALL" else 0.45)
                 px = c["ask"] if buy else c["bid"]
                 self.vols[c["symbol"]] += q
-                self.flow.update(c["symbol"], {"LAST_PRICE": px, "TOTAL_VOLUME": self.vols[c["symbol"]]})
+                self.flow.update(c["symbol"], {"LAST_PRICE": px, "LAST_SIZE": q, "TOTAL_VOLUME": self.vols[c["symbol"]]})
             time.sleep(0.5)
 
 
@@ -432,7 +496,18 @@ def set_flow_contracts(symbol: str, chain: dict, per_side: int | None = None, n_
                 for c in cs:
                     if c.get("symbol") and not c.get("nonStandard"):
                         wanted.add(c["symbol"])
-    streamer.opt_wanted = wanted
+    # the chart and the Dealer page may watch different symbols: stream the 2 most recently requested ones (each about
+    # 2 x per_side strikes x n_exps x 2 sides contracts), dropping a symbol nobody asked for in 10 minutes
+    now = time.time()
+    _flow_syms[symbol] = (now, wanted)
+    for k in [k for k, (t, _) in _flow_syms.items() if now - t > FLOW_KEEP_S]:
+        _flow_syms.pop(k, None)
+    recent = sorted(_flow_syms.items(), key=lambda kv: -kv[1][0])[:FLOW_MAX_SYMBOLS]
+    streamer.opt_wanted = set().union(*(w for _, (_, w) in recent))
+
+
+_flow_syms: dict = {}          # symbol -> (last requested, contracts) for the option flow stream
+FLOW_KEEP_S, FLOW_MAX_SYMBOLS = 600, 2
 
 
 # ---------------------------------------------------------------- API
@@ -666,6 +741,7 @@ def build(symbol: str, max_days: int, range_pct: float, strike_count: int,
         result["emBands"] = {k: {**v, "anchor": a, "upper": round(a + v["move"], 2), "lower": round(a - v["move"], 2)}
                              for k, v in (result.get("em") or {}).items()}
         result["history"] = demo_history(result)
+        result["dataStatus"] = data_status(chain)
     else:
         chain = fetch_chain(symbol, max_days, strike_count_for(symbol, strike_count))
         dpos = ft = None
@@ -673,6 +749,7 @@ def build(symbol: str, max_days: int, range_pct: float, strike_count: int,
             dpos, dst, ft = dealer_inputs(symbol)
         result = gex.compute(chain, max_days=max_days, range_pct=range_pct, gamma_source=gsrc, vol_weight=volw,
                              dealer=dpos, flow_today=ft, charm_until=charm_horizon())
+        result["dataStatus"] = data_status(chain)
         if dmodel == "flow":
             result["dealerInfo"] = {"days": dst.get("days", 0), "day": dst.get("day")}
         if tf and subscribe:
@@ -734,11 +811,13 @@ def favicon():
 
 
 _last_good = {}
+STALE_MAX_SECONDS = 10 * 60     # after a failure the last good data is shown (marked stale) for at most 10 minutes
 
 
 # ---------------------------------------------------------------- Schwab login (expired / invalid token)
 TOKEN_ERRORS = ("token_invalid", "invalid_token", "InvalidTokenError", "refresh_token_authentication_error",
-                "invalid_grant", "invalid_client", "OAuthError", "unauthorized_client")
+                "invalid_grant", "invalid_client", "OAuthError", "unauthorized_client",
+                "401 Unauthorized")   # a revoked login answers plain 401; login_works() double-checks before any login page
 TOKEN_MAX_DAYS = 7.0        # Schwab makes you log in again every 7 days
 LOGIN = {"state": None, "msg": "", "started": 0.0, "done": 0.0}
 _login_lock = threading.Lock()
@@ -757,25 +836,43 @@ LOGIN_HELP = ("Your Schwab login has expired (Schwab requires logging in again e
 
 def start_relogin(reason="", manual=False):
     """Open the Schwab login page and swap in the new login when it's done (background; once at a time).
-    After a login that wasn't completed, it doesn't reopen by itself for 30 minutes (the button always works)."""
+    Before opening it (unless you clicked the button), one real request checks that the login is really
+    dead: a single rejected call must not send you to the login page. After a login that wasn't
+    completed, it doesn't reopen by itself for 30 minutes (the button always works)."""
     if DEMO:
         return
     with _login_lock:
-        if LOGIN["state"] == "running" and time.time() - LOGIN["started"] < 600:
+        if LOGIN["state"] in ("running", "checking") and time.time() - LOGIN["started"] < 600:
             return
         if not manual and LOGIN["state"] == "failed" and time.time() - LOGIN["done"] < 1800:
             return
-        LOGIN.update(state="running", msg=reason[:200], started=time.time())
+        if (not manual and client is not None and tg.STATS["lastCheckOk"] is True
+                and time.time() - (tg.STATS["lastCheck"] or 0) < 60):
+            return            # checked less than a minute ago and the login worked
+        prev = LOGIN["state"]
+        LOGIN.update(state="running" if (manual or client is None) else "checking", msg=reason[:200], started=time.time())
 
     def work():
         global client
+        if not manual and client is not None:
+            res = tg.login_works(client, TOKEN_PATH, is_token_error)
+            print(f"Schwab rejected a request ({reason[:120]}). Login check: {tg.STATS['lastCheckMsg']}")
+            if res is not False:      # works, or can't tell (network): keep going, no login page
+                LOGIN.update(state=prev if prev != "checking" else None, msg="", done=time.time())
+                with _lock:
+                    _cache.clear()
+                return
+            LOGIN.update(state="running", started=time.time())
         try:
             from schwab.auth import client_from_login_flow
             cfg = json.loads(CONFIG_PATH.read_text())
             print("\nSchwab login needed (" + (reason or "token expired") + "). Opening the Schwab login page in your browser...")
             new = client_from_login_flow(cfg["app_key"], cfg["app_secret"], cfg.get("callback_url", "https://127.0.0.1:8182"),
                                          str(TOKEN_PATH), callback_timeout=600.0, interactive=False)
-            client = new
+            if client is None or getattr(client, "session", None) is None:
+                client = tg.harden(new, TOKEN_PATH)
+            else:   # same client object everywhere, now with the new login (no part keeps the old one)
+                tg.transplant(client, new)
             with _lock:
                 _cache.clear()
                 _last_good.clear()
@@ -800,6 +897,14 @@ def login_status() -> dict:
         out["expiresInHours"] = round(TOKEN_MAX_DAYS * 24 - age / 3600, 1)
     except Exception:  # noqa: BLE001 - older schwab-py / no metadata
         pass
+    st = tg.STATS
+    out["renewals"] = st["refreshes"]
+    out["renewalsFailed"] = st["failedRenewals"]
+    sess = getattr(client, "session", None)
+    out["canRenew"] = bool((getattr(sess, "metadata", None) or {}).get("token_endpoint")) if sess is not None else None
+    out["takenOver"] = st["adopted"]
+    if st["lastCheck"]:
+        out["lastCheck"] = {"ago": round(time.time() - st["lastCheck"]), "ok": st["lastCheckOk"], "msg": st["lastCheckMsg"]}
     return out
 
 
@@ -813,11 +918,20 @@ def api_login():
 def friendly_error(e: Exception) -> str:
     text = f"{type(e).__name__}: {e}"
     API_HEALTH["err"], API_HEALTH["errAt"] = text[:200], time.time()
+    if isinstance(e, RateLimited):
+        return str(e) + ". Retrying automatically."
+    if "429" in text and "Too Many" in text:
+        note_rate_limit(30)
+        return ("Schwab rate limit reached (429 Too Many Requests): requests are paused for 30 seconds, "
+                "then resume automatically.")
     if is_token_error(text):
         start_relogin("Schwab said: " + text[:120])
         if LOGIN["state"] == "failed":
             return "Schwab login failed: " + LOGIN["msg"] + " Click \"Log in to Schwab\" to try again."
-        return LOGIN_HELP
+        if LOGIN["state"] == "running":
+            return LOGIN_HELP
+        return ("Schwab turned down one request (" + text[:100] + "). Checking that the login still works; "
+                "the page retries by itself.")
     if any(x in text for x in ("getaddrinfo", "11001", "Name or service not known", "nodename nor servname",
                                "ConnectError", "ConnectTimeout", "ReadTimeout", "Connection reset", "RemoteProtocolError")):
         return ("Can't reach Schwab right now (internet, Wi-Fi/VPN or DNS problem on this PC). "
@@ -831,6 +945,8 @@ def api_gex():
     max_days = int(request.args.get("days", 30))
     range_pct = float(request.args.get("range", 6)) / 100
     strike_count = int(request.args.get("strikes", 80))
+    if not (0 <= max_days <= 400 and 0.005 <= range_pct <= 0.5 and 4 <= strike_count <= 500):
+        raise ValueError("days 0-400, range 0.5-50 (%), strikes 4-500")
     gsrc = request.args.get("gamma", "schwab")
     tf = request.args.get("tf", "1m")
     if tf not in cdl.TIMEFRAMES:
@@ -849,16 +965,20 @@ def api_gex():
             _chain_cache.pop(k, None)
     try:
         data = build(symbol, max_days, range_pct, strike_count, gsrc, tf, volw, ext, dmodel)
+        data["wallStars"] = wall_stars(symbol, max_days, data)
     except Exception as e:  # show the problem on the page instead of crashing
         msg = friendly_error(e)
         with _lock:
             good = _last_good.get(key)
-        if good:   # keep showing the last good data, marked as stale
-            return jsonify({**good, "stale": f"{msg} Showing data from {good['updated']}."})
+        if good and time.time() - good.get("_ts", 0) <= STALE_MAX_SECONDS:
+            # keep showing the last good data for a while, clearly marked as stale (never silently)
+            ds = {**(good.get("dataStatus") or {}), "state": "stale", "reason": msg[:200]}
+            out = {k: v for k, v in good.items() if k != "_ts"}
+            return jsonify({**out, "stale": f"{msg} Showing data from {good['updated']}.", "dataStatus": ds})
         return jsonify({"error": msg}), 500
     with _lock:
         _cache[key] = (time.time(), data)
-        _last_good[key] = data
+        _last_good[key] = {**data, "_ts": time.time()}
     return jsonify(data)
 
 
@@ -932,7 +1052,7 @@ def api_trade():
     except Exception as e:
         return jsonify({"error": friendly_error(e)}), 500
     keep = ("symbol", "spot", "netGEX", "regime", "flip", "callWall", "putWall", "levels",
-            "byStrike", "emBands", "pdh", "pdl", "atmIV", "events", "term",
+            "byStrike", "emBands", "pdh", "pdl", "atmIV", "events", "term", "dataWarning", "ivQuality",
             "vannaFlow", "charmFlow", "charmHours", "greekStrikes", "rolloff", "closeEst", "dealerModel")
     t["gex"] = {k: g.get(k) for k in keep}
     if not DEMO:
@@ -1092,9 +1212,13 @@ def scan_one(symbol, max_days, ttl=60, buffer_pct=0.25, fund=None):
             "top": r["levels"][0] if r["levels"] else None,
             "emMove": em["move"] if em else None, "emPct": round(em["move"] / spot * 100, 2) if em else None,
             "emPos": round((spot - em["lower"]) / (em["upper"] - em["lower"]) * 100) if em and em["upper"] > em["lower"] else None,
-            "atmIV": r["atmIV"], "hot": hot,
+            "atmIV": r["atmIV"], "hot": hot, "dataWarning": r.get("dataWarning"),
+            "ivDefaulted": bool((r.get("ivQuality") or {}).get("defaulted")),
             "event": r["events"][0] if r.get("events") else None,
             "window": max_days,
+            # freshness of THIS row: when it was fetched and how old Schwab's quote was (the scanner shows a column)
+            "fetchedAt": int(time.time()),
+            "dataStatus": {"state": "demo", "quoteAgeSec": None, "delayed": False} if DEMO else data_status(chain),
         }
         # --- size: hedge demand vs average daily dollar volume (primary), market cap (secondary)
         adv, adv_n, adv_why = scan_adv(symbol, today)
@@ -1161,7 +1285,13 @@ def api_scan():
         rows = list(pool.map(lambda s_: scan_one(s_, max_days, ttl, buf, fund), syms))
     rows = [dict(x) for x in rows]            # scores are relative to this list: don't touch the cached rows
     spx.score_rows(rows)
-    ranked = sorted((x for x in rows if not x.get("error") and x.get("score") and not x["score"]["thin"]),
+    now_s = time.time()
+    for x in rows:                          # age of each row at the moment it is sent (cached rows are older)
+        if x.get("fetchedAt"):
+            x["ageSec"] = int(now_s - x["fetchedAt"])
+    ranked = sorted((x for x in rows if not x.get("error") and x.get("score") and not x["score"]["thin"]
+                     and not x.get("ivDefaulted")             # no real implied vol: levels can't be trusted
+                     and (x.get("dataStatus") or {}).get("state") not in ("stale", "delayed")),   # never rank old data
                     key=lambda x: -x["score"]["points"])
     top = [{"symbol": x["symbol"], **x["score"]} for x in ranked[:10]]
     alerts = REGIME.recent(syms, time.time() - 4 * 3600)
@@ -1268,7 +1398,7 @@ def bars_for_day(symbol: str, day: str):
         need_extended_hours_data=False)
     r.raise_for_status()
     bars = [{"time": c["datetime"] // 1000, "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"]}
-            for c in r.json().get("candles", [])
+            for c in cdl.clean_candles(r.json().get("candles", []))
             if cdl._et(c["datetime"]).date().isoformat() == day]
     _bars_cache[key] = (time.time(), bars)
     return bars
@@ -1347,24 +1477,63 @@ def bad_param(e):  # e.g. a non-numeric ?days= in a hand-typed URL
     return jsonify({"error": f"bad request: {e}"}), 400
 
 
+def wall_stars(symbol, max_days, r):
+    """1-5 star rating of the call wall and put wall shown on the chart, scored exactly like Simple
+    mode's key levels (GEX size, other levels at the same price, level-log hold rates), from the same
+    data the chart shows. {} when it can't be scored (never breaks the chart)."""
+    try:
+        phase, _mins, today = session_phase()
+        vw = None
+        if phase in ("open", "mid", "last") and r.get("tf") in cdl.INTRADAY:
+            sb = pln.session_bars(r.get("candles") or [], today)
+            vw = pln.vwap_of(sb) if sb else None
+        zones = pln.build_zones(r, vw, level_stats(symbol, max_days), phase, today)
+    except Exception as e:  # noqa: BLE001
+        print(f"[stars] wall stars unavailable: {type(e).__name__}: {e}")
+        return {}
+    out = {}
+    for side, kind in (("call", "callwall"), ("put", "putwall")):
+        z = next((z for z in zones if kind in z["kinds"]), None)
+        if z:
+            out[side] = {"stars": z["stars"], "label": z["label"], "behavior": z["behavior"]}
+    return out
+
+
+def live_setups(symbol, max_days, r, phase, today):
+    """The one place live setups are found (game plan and the day-trade scan): regular-session, COMPLETED
+    5-minute bars only (the bar still forming can't trigger a setup), and nothing from stale / delayed data
+    or without price history. Returns (bars, level stats, zones, tracked setups, data status, blocked reason)."""
+    now_ts = time.time()
+    bars = [b for b in (r.get("candles") or []) if not b.get("ext") and (DEMO or b["time"] + 300 <= now_ts)]
+    stats = level_stats(symbol, max_days)
+    sb = pln.session_bars(bars, today) if phase in ("open", "mid", "last") else []
+    zones = pln.build_zones(r, pln.vwap_of(sb) if sb else None, stats, phase, today)
+    ds = r.get("dataStatus") or {}
+    blocked = None
+    if ds.get("state") in ("stale", "delayed"):
+        blocked = (f"No new setups: the price data is {ds['state']}"
+                   + (f" (last quote {ds.get('quoteTime')})" if ds.get("quoteTime") else "") + ".")
+    elif r.get("candleError"):
+        blocked = "No new setups: the 5-minute price history is unavailable right now."
+    found = [] if blocked else pln.detect_setups(r, bars, zones, phase, today)
+    setups = TRACKER.update(symbol, today, found, bars) if phase in ("open", "mid", "last") else []
+    return bars, stats, zones, setups, ds, blocked
+
+
 @app.route("/api/plan")
 def api_plan():
     symbol = request.args.get("symbol", "QQQ").upper().strip()
     dmodel = "flow" if request.args.get("dealer") == "flow" else "standard"
+    max_days = int(request.args.get("days", 7))          # a bad value is a 400 (bad_param), not a 500
     try:
-        max_days = int(request.args.get("days", 7))
         phase, mins, today = session_phase()
         r = cached_build(symbol, max_days, tf="5m", dmodel=dmodel)
-        # regular-session, completed 5-minute bars only (the bar still forming can't trigger a setup)
-        now_ts = time.time()
-        bars = [b for b in (r.get("candles") or []) if not b.get("ext") and (DEMO or b["time"] + 300 <= now_ts)]
-        stats = level_stats(symbol, max_days)
-        sb = pln.session_bars(bars, today) if phase in ("open", "mid", "last") else []
-        zones = pln.build_zones(r, pln.vwap_of(sb) if sb else None, stats, phase, today)
-        found = pln.detect_setups(r, bars, zones, phase, today)
-        setups = TRACKER.update(symbol, today, found, bars) if phase in ("open", "mid", "last") else []
+        bars, stats, zones, setups, ds, blocked = live_setups(symbol, max_days, r, phase, today)
         out = pln.game_plan(r, bars, phase, today, stats, setups, mins)
         out["updated"] = r.get("updated")
+        out["dataStatus"] = ds
+        if blocked:
+            out["setupsBlocked"] = blocked
         # ---- volatility check + edge tracker (never breaks the plan if they fail)
         try:
             out["vol"] = vol_now(symbol, r)
@@ -1412,7 +1581,7 @@ def daily_closes(symbol):
         r = client.get_price_history_every_day(SYMBOL_MAP.get(symbol, symbol), start_datetime=end - timedelta(days=160),
                                                end_datetime=end)
         r.raise_for_status()
-        out = [(cdl._et(c["datetime"]).date().isoformat(), c["close"]) for c in r.json().get("candles", []) if c.get("close")]
+        out = [(cdl._et(c["datetime"]).date().isoformat(), c["close"]) for c in cdl.clean_candles(r.json().get("candles", []))]
     _daily_cache[symbol] = (time.time(), out)
     return out
 
@@ -1441,7 +1610,7 @@ def bars_with_volume(symbol, day):
         need_extended_hours_data=False)
     r.raise_for_status()
     by_day: dict = {}
-    for c in r.json().get("candles", []):
+    for c in cdl.clean_candles(r.json().get("candles", [])):
         et = cdl._et(c["datetime"])
         m = et.hour * 60 + et.minute
         if m < cdl.REG_OPEN or m >= 16 * 60:
@@ -1534,8 +1703,8 @@ def edge_refresh(symbol, max_days, min_gap=0):
 @app.route("/api/edge")
 def api_edge():
     symbol = request.args.get("symbol", "QQQ").upper().strip()
+    max_days = int(request.args.get("days", 7))
     try:
-        max_days = int(request.args.get("days", 7))
         if DEMO:
             return jsonify(demo_edge())
         edge_refresh(symbol, max_days)
@@ -1546,7 +1715,7 @@ def api_edge():
         job = dict(EDGE.jobs.get((symbol, max_days)) or {})
         return jsonify({"symbol": symbol, "report": EDGE.report(symbol, max_days), "pooled": EDGE.report("*", max_days),
                         "pooledSymbols": EDGE.symbols(max_days), "job": job, "vol": vol, "snapshots": len(LEVELLOG.snapshots(symbol, max_days)),
-                        "minN": edg.MIN_N, "minNOpt": edg.MIN_N_OPT})
+                        "minN": edg.MIN_N, "minNOpt": edg.MIN_N_OPT, "provenN": ev.PROVEN_MIN_N, "setups": len(edg.TYPES)})
     except Exception as e:  # noqa: BLE001
         return jsonify({"error": friendly_error(e)}), 500
 
@@ -1592,7 +1761,7 @@ def demo_edge():
     r = cached_build("QQQ", 7)
     _demo_edge = {"symbol": "QQQ (DEMO)", "report": rep, "pooled": rep, "pooledSymbols": ["QQQ"], "job": {},
                   "vol": edg.vol_state(edg.iv_of(r), rv_before("QQQ", "2026-11-25")), "snapshots": 60,
-                  "minN": edg.MIN_N, "minNOpt": edg.MIN_N_OPT, "demo": True}
+                  "minN": edg.MIN_N, "minNOpt": edg.MIN_N_OPT, "provenN": ev.PROVEN_MIN_N, "setups": len(edg.TYPES), "demo": True}
     return _demo_edge
 
 
@@ -2139,7 +2308,7 @@ def daily_bars(symbol):
     r = client.get_price_history_every_day(SYMBOL_MAP.get(symbol, symbol), start_datetime=end - timedelta(days=int(365.25 * 5.6)),
                                            end_datetime=end)
     r.raise_for_status()
-    cs = (r.json() or {}).get("candles") or []
+    cs = cdl.clean_candles((r.json() or {}).get("candles") or [])
     bars = [{"time": int(c["datetime"] // 1000), "open": c["open"], "high": c["high"], "low": c["low"],
              "close": c["close"], "volume": c.get("volume") or 0} for c in cs if c.get("close")]
     if not bars:
@@ -2177,11 +2346,18 @@ def live_quotes(symbols):
 DEMO_NOW = datetime(2026, 11, 25, 20, 45, tzinfo=timezone.utc)
 
 
+DEMO_ETF = {"SPY": (0.010, 0.0007), "QQQ": (0.013, 0.00084), "IWM": (0.014, 0.00049), "SPX": (0.010, 0.0007),
+            "RSP": (0.010, 0.00056)}     # index-like demo series: (daily vol, daily drift)
+
+
 def demo_daily(symbol):
     rnd = random.Random(sum(ord(ch) * (i + 1) for i, ch in enumerate(symbol)))
     px = rnd.uniform(40, 400)
     vol = rnd.uniform(0.012, 0.03)
     drift = rnd.uniform(-0.0004, 0.0009)
+    etf = DEMO_ETF
+    if symbol in etf or symbol.startswith("XL") or symbol == "SMH":   # index-like: realistic volatility and drift
+        vol, drift = etf.get(symbol, (0.012, rnd.uniform(-0.0002, 0.0005)))
     bars, d = [], datetime(2021, 6, 1)
     end = datetime(2026, 11, 24)
     while d <= end:
@@ -2221,7 +2397,7 @@ def demo_chain(symbol, spot, iv, now=DEMO_NOW):
             m = k / spot - 1
             for side, mp in (("C", cm), ("P", pm)):
                 v = max(0.05, iv - 0.6 * m + 2.0 * m * m)
-                prc = opp.bs_price(spot, k, t, v, side == "C", r=0.0)
+                prc = opp.bs_price(spot, k, t, v, side == "C")
                 spr = max(0.01, round(0.012 * prc + 0.01, 2))
                 rnd = random.Random(int(k * 100) + len(key) * 7 + (1 if side == "C" else 2))
                 oi = int(rnd.uniform(200, 4000) * math.exp(-abs(m) * 12))
@@ -2254,12 +2430,14 @@ def _contract_chain(symbol, days):
 
 
 def build_trade(sym, setup, side, kind, price, stop_u, t1_u, t2_u, hold_days, chain, st, mkt, rel_vol, confluence,
-                why, settings, now=None, warn=None):
+                why, settings, now=None, warn=None, conflict=None):
     """Turn an underlying setup into a full option trade (or a 'watching' row with the reason it didn't qualify)."""
     call = side == "long"
     item = {"symbol": sym, "setup": setup, "side": side, "dir": "CALL" if call else "PUT", "type": kind,
             "under": {"price": round(price, 2), "stop": round(stop_u, 2), "t1": round(t1_u, 2), "t2": round(t2_u, 2)},
-            "hold": hold_days, "why": why, "warnings": list(warn or []), "record": st}
+            "hold": hold_days, "why": why, "warnings": list(warn or []) + ([conflict] if conflict else []),
+            "conflict": conflict,
+            "record": {k: v for k, v in (st or {}).items() if k != "outcomes"} if st is not None else None}
     rows = opp.chain_rows(chain, now)
     if kind == "swing":
         c, why_not = opp.pick_contract(rows, price, call, 14, 50, 30, 0.65, min_oi=100)
@@ -2284,8 +2462,17 @@ def build_trade(sym, setup, side, kind, price, stop_u, t1_u, t2_u, hold_days, ch
         return item
     item["plan"] = plan
     days = hold_days if kind == "swing" else 90 / 390
-    odds = opp.market_odds(price, t2_u, stop_u, c["iv"], days)
+    md_ = opp.market_odds(price, t2_u, stop_u, c["iv"], days, detail=True)
+    odds = md_["p"] if md_ else None
     item["marketOdds"] = odds
+    if md_:
+        item["marketDetail"] = {k: md_[k] for k in ("pTarget", "pStop", "pNeither")}
+    # does the edge survive the option's spread, decay and commissions? (swing: the stock's own backtest trades
+    # replayed on this contract; day trades without history: the market model)
+    outs = (st or {}).get("outcomes") if kind == "swing" else None
+    oev = opp.option_ev(c, price, call, abs(price - stop_u), outcomes=outs, model=None if outs else md_,
+                        days_hold=hold_days if kind == "swing" else 90 / 390)
+    item["optionEV"] = oev
     # events (earnings etc.) priced before the chosen expiration
     try:
         frows = gex.flatten_chain(chain, 60, now)
@@ -2310,7 +2497,8 @@ def build_trade(sym, setup, side, kind, price, stop_u, t1_u, t2_u, hold_days, ch
     if prob is None:
         item["reason"] = "no probability estimate"
         return item
-    ev_, sc = opp.score(prob, plan, n, (st or {}).get("exp"), aligned, flow.get("agrees"), rel_vol, confluence)
+    ev_, sc = opp.score(prob, plan, n, (st or {}).get("exp"), aligned, flow.get("agrees"), rel_vol, confluence,
+                        ev_override=(oev or {}).get("evPerRisk"))
     item["ev"], item["score"] = ev_, sc
     item["scored"] = True
     return qualify(item, settings)
@@ -2341,7 +2529,12 @@ def qualify(item, settings):
         fails.append("ev"); reasons.append("negative expected value on the option")
     if item.get("event"):
         fails.append("event"); reasons.append("event before expiration")
-    if no_history and settings.get("untested", True) and set(fails) <= {"trades", "prob", "exp"} \
+    if item.get("conflict"):
+        fails.append("conflict"); reasons.append(item["conflict"])
+    evd = item.get("evidence") or {}
+    if evd and not evd.get("ok", True):
+        fails.append("evidence"); reasons.append(evd.get("reason") or "the setup has no edge after costs")
+    if no_history and settings.get("untested", True) and set(fails) <= {"trades", "prob", "exp", "ev"} \
             and odds is not None and odds >= settings["minProb"]:
         item["untested"] = True           # passes everything that doesn't need history
     item["fails"] = fails
@@ -2350,7 +2543,8 @@ def qualify(item, settings):
     return item
 
 
-BLOCK_TEXT = {"exp": "average result too low", "ev": "option overpriced for the move (negative value)",
+BLOCK_TEXT = {"evidence": "the setup loses money after costs (same rule as the Trade Desk)", "exp": "average result too low", "ev": "negative expected value on the option after spread, decay and commissions",
+              "conflict": "call and put signals on the same stock",
               "odds": "market odds too low", "prob": "track record too low", "trades": "not enough history",
               "event": "event before expiration", "unpriced": "entry missed / no suitable contract"}
 
@@ -2458,7 +2652,7 @@ def run_swing_scan():
     except Exception as e:  # noqa: BLE001
         mkt = {"trend": "unknown", "error": str(e)[:120]}
     quotes = {} if DEMO else live_quotes(syms)
-    cands, skipped = [], []
+    cands, skipped, bts = [], [], {}
     for i, sym in enumerate(syms):
         OPP["progress"] = f"swing scan {i + 1}/{len(syms)}: {sym}"
         try:
@@ -2472,19 +2666,33 @@ def run_swing_scan():
             skipped.append({"symbol": sym, "reason": why})
             continue
         bt = _backtest_cached(sym, cb)
+        bts[sym] = bt
         I = opp.indicators(cb)
         last = len(cb) - 1
         sigs = opp.signals_at(I, last)
         rel_vol = float(I.v[last] / I.vavg20[last]) if I.vavg20[last] == I.vavg20[last] and I.vavg20[last] > 0 else None
+        both = {sd for _, sd in sigs} == {"long", "short"}     # e.g. mean-reversion long + breakdown short
         for setup, side in sigs:
             cands.append({"symbol": sym, "setup": setup, "side": side, "atr": float(I.atr14[last]),
+                          "conflict": ("conflicting signals: " + ", ".join(f"{a} {b}" for a, b in sigs)) if both else None,
                           "close": float(I.c[last]), "signalTime": cb[last]["time"], "relVol": rel_vol,
                           "stats": bt.get((setup, side)), "conf": sum(1 for s in sigs if s[1] == side)})
+    # the same evidence rule as the Trade Desk: the setup's pooled record (your watchlist + the long-run research
+    # record, after costs) must be paper-eligible, else the pick is greyed out whatever one stock's record says
+    pooled = dsk.pool_evidence(bts)
     items = []
     for j, cd in enumerate(cands):
         sym = cd["symbol"]
         OPP["progress"] = f"pricing contracts {j + 1}/{len(cands)}: {sym}"
+        okv, whyv = dsk.tradeable(pooled, (cd["setup"], cd["side"]))
+        pe = pooled.get((cd["setup"], cd["side"])) or {}
+        evid = {"ok": okv, "reason": whyv, "v": pe.get("v", "data"), "label": pe.get("label", "no record"),
+                "n": pe.get("n"), "exp": pe.get("exp"), "t": pe.get("t")}
         sm, tm, hold = opp.SETUPS[cd["setup"]]
+        if not DEMO and in_session() and not quotes.get(sym):
+            # in market hours an entry checked against yesterday's close could already be missed
+            skipped.append({"symbol": sym, "reason": "no live quote from Schwab: the entry can't be checked"})
+            continue
         price = quotes.get(sym) or cd["close"]
         if DEMO:
             price = round(cd["close"] * (1 + 0.002 * (1 if cd["side"] == "long" else -1)), 2)
@@ -2493,7 +2701,7 @@ def run_swing_scan():
         moved = (price - cd["close"]) * (1 if long_ else -1)
         why = opp.SETUP_WHY.get((cd["setup"], cd["side"]), "")
         base = {"symbol": sym, "setup": cd["setup"], "side": cd["side"], "dir": "CALL" if long_ else "PUT",
-                "type": "swing", "why": why, "record": cd["stats"], "hold": hold, "signalTime": cd["signalTime"]}
+                "type": "swing", "why": why, "evidence": evid, "record": {k: v for k, v in (cd["stats"] or {}).items() if k != "outcomes"} if cd["stats"] else None, "hold": hold, "signalTime": cd["signalTime"]}
         if sym in movers:
             base["mover"] = movers[sym]
         if moved > 0.6 * a:
@@ -2504,14 +2712,19 @@ def run_swing_scan():
             continue
         stop_u = price - sm * a if long_ else price + sm * a
         t2_u = price + tm * a if long_ else price - tm * a
-        t1_u = price + 0.5 * tm * a if long_ else price - 0.5 * tm * a
+        # Target 1 as on the Trade Desk (desk.levels): 1R, or halfway to Target 2 when Target 2 is under 1R
+        t1d = sm * a if tm > sm else 0.5 * tm * a
+        t1_u = price + t1d if long_ else price - t1d
         try:
             chain = demo_chain(sym, price, 0.22 + (sum(map(ord, sym)) % 30) / 100) if DEMO else _contract_chain(sym, 50)
             it = build_trade(sym, cd["setup"], cd["side"], "swing", price, stop_u, t1_u, t2_u, hold, chain, cd["stats"], mkt,
-                             cd["relVol"], cd["conf"], why, settings, now=DEMO_NOW if DEMO else None)
+                             cd["relVol"], cd["conf"], why, settings, now=DEMO_NOW if DEMO else None,
+                             conflict=cd.get("conflict"))
         except Exception as e:  # noqa: BLE001
             it = {**base, "reason": "option chain unavailable: " + friendly_error(e)[:100]}
         it["signalTime"] = cd["signalTime"]
+        it["evidence"] = evid
+        qualify(it, settings)
         if sym in movers:
             it["mover"] = movers[sym]
         it["id"] = f"{sym}|{cd['setup']}|{cd['side']}|{datetime.fromtimestamp(cd['signalTime'], timezone.utc).date().isoformat()}"
@@ -2541,12 +2754,9 @@ def run_day_scan():
         try:
             r = cached_build(sym, 7, tf="5m", subscribe=False)
             now_ts = time.time()
-            bars = [b for b in (r.get("candles") or []) if not b.get("ext") and (DEMO or b["time"] + 300 <= now_ts)]
-            stats = level_stats(sym, 7)
-            sb = pln.session_bars(bars, today)
-            zones = pln.build_zones(r, pln.vwap_of(sb) if sb else None, stats, phase, today)
-            found = pln.detect_setups(r, bars, zones, phase, today)
-            setups = TRACKER.update(sym, today, found, bars)
+            bars, stats, zones, setups, ds, blocked = live_setups(sym, 7, r, phase, today)
+            if blocked:
+                continue
             if not DEMO:
                 try:
                     log_live_setups(sym, 7, setups, phase, vol_now(sym, r))
@@ -2568,13 +2778,19 @@ def run_day_scan():
                 risk = abs(s["entry"] - s["stop"])
                 if (price - s["stop"]) * (1 if long_ else -1) <= 0 or (s["target"] - price) * (1 if long_ else -1) <= 0.5 * risk:
                     continue   # already stopped, or most of the move is gone
-                b = edge_badge(sym, 7, f"{s['kind']}|{s['side']}", "pos" if r["regime"] == "positive" else "neg") or {}
+                b = edge_badge(sym, 7, f"{s['kind']}|{s['side']}", s.get("regime")) or {}   # the setup's own regime
                 st = {"n": b.get("n") or 0, "win": b.get("win"), "exp": b.get("exp"), "scope": b.get("scope")}
+                evid = {"ok": b.get("v") != "losing", "v": b.get("v") or "data", "label": b.get("label") or "no record yet",
+                        "n": b.get("n"), "exp": b.get("exp"),
+                        "reason": f"this setup has lost money on its Edge record ({(b.get('exp') or 0):+.2f}R over {b.get('n')} signals)"
+                        if b.get("v") == "losing" else None}
                 stop_u = price - risk if long_ else price + risk
                 t2_u = s["target"]
                 t1_u = price + 0.5 * (t2_u - price)
                 it = build_trade(sym, s["kind"], s["side"], "day", price, stop_u, t1_u, t2_u, 1, chain, st, mkt, None, 1,
                                  s.get("why") or "", settings, now=DEMO_NOW if DEMO else None)
+                it["evidence"] = evid
+                qualify(it, settings)
                 it["id"] = f"{sym}|{s['kind']}|{s['side']}|{today}|{s['time']}"
                 it["level"] = s.get("level")
                 items.append(it)
@@ -2651,6 +2867,7 @@ def opp_run(kinds):
         if "swing" in kinds:
             res["swing"] = run_swing_scan()
             OPP["lastSwing"] = time.time()
+            DESK["last"] = None          # the desk re-evaluates on the fresh scan (next view or below)
         if "day" in kinds:
             res["day"] = run_day_scan()
             OPP["lastDay"] = time.time()
@@ -2803,6 +3020,465 @@ def api_opps_settings():
     return jsonify({**opp_view(), "settings": s})
 
 # ================================================================ pro tools
+# ---------------------------------------------------------------- Trade Desk (desk.py): the decision screen
+import desk as dsk  # noqa: E402
+import manage as mg  # noqa: E402
+import re  # noqa: E402
+
+DESK_RISK_PATH = HIST_DIR / "desk_risk.json"
+PAPER = dsk.PaperBook(HIST_DIR / "desk_paper.json")
+DESK = {"state": "idle", "progress": "", "result": None, "error": None, "last": None}
+_desk_lock = threading.Lock()
+DESK_MAX_SYMBOLS = 120
+DESK_STALE_SECONDS = 15 * 60
+
+
+def _desk_day():
+    return (date(2026, 11, 25) if DEMO else et_now().date()), (False if DEMO else session_over_today())
+
+
+def _desk_bars(sym, today, over):
+    """Completed daily bars, each with an ISO 'date', or None."""
+    if DEMO and sym == "VIX":
+        return None              # no believable synthetic VIX: the desk falls back to SPY realized vol
+    try:
+        bars = demo_daily(sym) if DEMO else daily_bars(sym)
+    except Exception as e:  # noqa: BLE001
+        print(f"[desk] {sym}: no daily bars ({friendly_error(e)[:80]})")
+        return None
+    cb = opp.completed_bars(bars, today, over)
+    for b in cb:
+        b.setdefault("date", datetime.fromtimestamp(b["time"], timezone.utc).date().isoformat())
+    return cb
+
+
+def _desk_futures():
+    """/ES and /NQ change since the prior settlement. Returns the ES fields at the top level (the verdict uses
+    ES) and both in "list"; None when neither quote is usable."""
+    if DEMO:
+        return None
+    try:
+        r = client.get_quotes(["/ES", "/NQ"])
+        r.raise_for_status()
+        out = []
+        for key, v in (r.json() or {}).items():
+            q = (v or {}).get("quote", {})
+            last, close = q.get("lastPrice"), q.get("closePrice")
+            if last and close:
+                qt = q.get("quoteTime") or q.get("tradeTime")
+                out.append({"symbol": "/" + key.lstrip("/")[:2], "last": last, "chg": last / close - 1,
+                            "ageSec": round(time.time() - qt / 1000) if qt else None})
+        if out:
+            es = next((x for x in out if x["symbol"] == "/ES"), out[0])
+            return {**es, "list": out}
+    except Exception as e:  # noqa: BLE001
+        print("[desk] futures quote:", friendly_error(e)[:80])
+    return None
+
+
+def desk_positions():
+    """Open positions for heat, count and correlation: long options risk their value; shares and short options
+    count toward the position limit and correlation (their risk depends on stops this app doesn't know)."""
+    data, err = positions_data()
+    if err or not data:
+        return [], None
+    out = {}
+    for r in data.get("positions", []):
+        u = r.get("underlying")
+        if not u:
+            continue
+        d = out.setdefault(u, {"underlying": u, "delta": 0.0, "risk": 0.0})
+        d["delta"] += r.get("delta") or 0
+        if r.get("type") == "OPTION" and (r.get("qty") or 0) > 0:
+            d["risk"] += abs(r.get("value") or 0)
+    rows = [{**v, "direction": 1 if v["delta"] >= 0 else -1} for v in out.values()]
+    net_liq = sum(a.get("netLiq") or 0 for a in data.get("accounts", [])) or None
+    return rows, net_liq
+
+
+def desk_run():
+    """One full desk evaluation (runs in a background thread; the page polls /api/desk)."""
+    if not _desk_lock.acquire(blocking=False):
+        return
+    _scan_ctx.on = True
+    try:
+        DESK["state"], DESK["error"] = "running", None
+        today, over = _desk_day()
+        DESK["progress"] = "market: indexes, VIX, sectors"
+        idx = {s: _desk_bars(s, today, over) for s in ("SPY", "QQQ", "IWM", "SPX")}
+        vix = _desk_bars("VIX", today, over)
+        sectors = {s: b for s in dsk.SECTOR_ETFS for b in [_desk_bars(s, today, over)] if b}
+        rsp = _desk_bars("RSP", today, over)
+        spy_gex, ds = None, None
+        try:
+            spy_gex = cached_build("SPY", 7, tf=None, subscribe=False)
+            ds = spy_gex.get("dataStatus")
+        except Exception as e:  # noqa: BLE001
+            print("[desk] SPY GEX:", friendly_error(e)[:80])
+        market = dsk.market_snapshot(idx, vix, sectors, rsp, spy_gex, _desk_futures())
+        # the trend uses completed daily closes only (no repainting); the tiles also show the live price
+        dsk.add_live_prices(market, {} if DEMO else live_quotes(["SPY", "QQQ", "IWM", "SPX", "VIX"]), time.time())
+        _, syms = opp_watchlist()
+        syms = list(dict.fromkeys(["SPY", "QQQ", "IWM"] + [s for s in syms if s not in ("SPX", "NDX", "RUT", "VIX")]))
+        if DEMO:      # a broader sample watchlist so the demo shows the gates at work
+            syms = list(dict.fromkeys(syms + ("AAPL MSFT NVDA AMZN META GOOGL AVGO TSLA AMD NFLX CRM ADBE QCOM TXN MU AMAT "
+                                              "PLTR JPM BAC GS COP XOM LLY UNH COST WMT HD DE GE UPS FDX DOCU NOW V MA AXP ICE "
+                                              "ZM ROKU NET").split()))[:60]
+        else:
+            syms = syms[:DESK_MAX_SYMBOLS]
+        quotes = {} if DEMO else live_quotes(syms)
+        universe = {}
+        for i, sym in enumerate(syms):
+            DESK["progress"] = f"signals {i + 1}/{len(syms)}: {sym}"
+            cb = idx.get(sym) if sym in idx else _desk_bars(sym, today, over)
+            if not cb or len(cb) < 260:
+                continue
+            universe[sym] = {"bars": cb, "bt": _backtest_cached(sym, cb), "price": quotes.get(sym)}
+
+        def chain_fn(sym):
+            DESK["progress"] = f"choosing a contract: {sym}"
+            if DEMO:
+                c = universe[sym]["bars"][-1]["close"]
+                return demo_chain(sym, c, 0.22 + (sum(map(ord, sym)) % 30) / 100)
+            return fetch_chain(sym, 75, strike_count_for(sym, 60))
+        risk = dsk.risk_settings(DESK_RISK_PATH)
+        positions, net_liq = desk_positions()
+        if not risk.get("account") and net_liq:
+            risk = {**risk, "account": round(net_liq, 2), "accountFrom": "Schwab net liquidation value"}
+        # during the session, a contract whose own quote is over 15 minutes old is never recommended
+        res = dsk.evaluate(universe, market, chain_fn, risk, positions, now=DEMO_NOW if DEMO else None,
+                           quote_max_age=None if DEMO or not in_session() else 15 * 60,
+                           need_live=not DEMO and in_session())
+        # never recommend on stale or delayed data
+        if ds and ds.get("state") in ("stale", "delayed"):
+            res["blocked"] = f"Market data is {ds['state'].upper()}: no recommendations until it is live."
+            for p in res["picks"]:
+                res["rejected"].append({"symbol": p["symbol"], "setup": p["setup"], "side": p["side"],
+                                        "reason": res["blocked"], "stage": "data"})
+            res["picks"], res["oversize"] = [], []
+            res["noTrade"] = res["blocked"]
+        # the morning data check (9:45 ET): a failed check pauses new picks for the day until it passes
+        dc = DATACHECK.get("result")
+        if dc and DATACHECK.get("day") == today.isoformat():
+            res["dataCheck"] = {k: dc.get(k) for k in ("summary", "level", "time")}
+            if dc.get("level") == "bad" and res["picks"]:
+                why = f"The {dc.get('time', '')[-5:]} live-data check found problems ({dc.get('summary')}): no new picks until it passes."
+                for p in res["picks"]:
+                    res["rejected"].append({"symbol": p["symbol"], "setup": p["setup"], "side": p["side"], "reason": why, "stage": "data"})
+                res["picks"], res["oversize"] = [], []
+                res["blocked"] = res["noTrade"] = why
+        guard = None
+        try:
+            guard = risk_status() if not DEMO else None
+        except Exception:  # noqa: BLE001
+            pass
+        if guard and guard.get("level") == "hit":
+            res["paperOnly"] = "Daily loss or trade limit reached: picks are for paper trading only today."
+        for p_ in res["picks"] + res.get("oversize", []):
+            p_["tos"] = trd.tos_symbol({"symbol": p_["optionSymbol"]}, p_["symbol"]) if p_.get("optionSymbol") else None
+            p_["order"] = mg.order_text(p_, (p_.get("size") or {}).get("contracts"))
+            if DEMO:
+                p_["priceSrc"] = "demo"
+            try:
+                p_["ivRank"] = desk_iv_rank(p_["symbol"], chain_fn)
+            except Exception as e:  # noqa: BLE001
+                p_["ivRank"] = {"status": "error", "error": friendly_error(e)[:80]}
+            if (p_["ivRank"] or {}).get("label") == "expensive":
+                p_.setdefault("warnings", []).append(f"IV rank {p_['ivRank']['rank']}: options are expensive for this stock "
+                                                     f"(top of its {p_['ivRank']['days']}-day range); the share version or a smaller size fits better")
+        res["market"] = market
+        res["dataStatus"] = ds
+        if not DEMO and not in_session():
+            res["sessionNote"] = ("Market closed: signals use the last completed session and option quotes are from the "
+                                  "close. Re-check the entry zone and the contract's bid/ask after the open before trading.")
+        res["universe"] = len(universe)
+        res["asOf"] = datetime.now().strftime("%H:%M:%S")
+        res["signalDay"] = (universe.get("SPY") or {}).get("bars", [{}])[-1].get("date")
+        # every trade that passed every check is paper-logged, including those too large for this account's risk
+        # limit: the paper record measures the desk's calls, not the account size
+        PAPER.log(res["picks"] + res.get("oversize", []), today.isoformat(), int(time.time()))
+        try:
+            PAPER.resolve(lambda s: (universe.get(s) or {}).get("bars") or _desk_bars(s, today, over) or [])
+        except Exception as e:  # noqa: BLE001
+            print("[desk] paper resolve:", e)
+        DESK["result"] = res
+        DESK["last"] = time.time()
+    except Exception as e:  # noqa: BLE001
+        DESK["error"] = friendly_error(e)
+        print("[desk] failed:", type(e).__name__, e)
+    finally:
+        _scan_ctx.on = False
+        DESK["state"], DESK["progress"] = "idle", ""
+        _desk_lock.release()
+
+
+def desk_start():
+    if DESK["state"] != "running":
+        threading.Thread(target=desk_run, daemon=True).start()
+
+
+@app.route("/api/desk")
+def api_desk():
+    stale = DESK["last"] is None or time.time() - DESK["last"] > DESK_STALE_SECONDS
+    if stale and DESK["state"] != "running":
+        desk_start()
+    return jsonify({"state": DESK["state"], "progress": DESK["progress"], "error": DESK["error"],
+                    "result": DESK["result"], "paper": PAPER.summary(), "risk": dsk.risk_settings(DESK_RISK_PATH),
+                    "demo": DEMO, "age": None if DESK["last"] is None else round(time.time() - DESK["last"])})
+
+
+@app.route("/api/desk/scan", methods=["POST"])
+def api_desk_scan():
+    desk_start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/desk/risk", methods=["POST"])
+def api_desk_risk():
+    try:
+        s = dsk.save_risk_settings(DESK_RISK_PATH, request.get_json(silent=True) or {})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    DESK["last"] = None            # re-size on the next view
+    return jsonify(s)
+
+
+# ---- trade management, alerts, data check, analytics, end-of-day report (manage.py)
+ALERTS = mg.AlertBook(HIST_DIR / "desk_alerts.json")
+DATACHECK = {"day": None, "result": None, "running": False}
+REPORT_DIR = HIST_DIR / "reports"
+_manage_cache = {}
+_ivr_cache = {}
+DATACHECK_AT = (9, 45)          # ET
+EOD_AT = (16, 15)               # ET
+
+
+def desk_iv_rank(sym, chain_fn):
+    """IV rank of today's ~30-day ATM IV within this stock's saved chain snapshots (needs 30+ days)."""
+    days = CHAINS.days(sym)[-252:]
+    key = (sym, days[-1] if days else None, len(days))
+    hist = _ivr_cache.get(key)
+    if hist is None:
+        hist = []
+        for d in days:
+            try:
+                rec = CHAINS.load(sym, d)
+                v = mg.atm_iv(rec) if rec else None
+            except Exception:  # noqa: BLE001
+                v = None
+            if v:
+                hist.append((d, v))
+        _ivr_cache[key] = hist
+    if len(hist) < 30:
+        return mg.iv_rank(hist, None)
+    return mg.iv_rank(hist, mg.atm_iv(snp.compact(chain_fn(sym))))
+
+
+def desk_manage(force=False) -> dict:
+    """Every open desk trade (paper, plus your real position on the same contract) with what to do now."""
+    hit = _manage_cache.get("m")
+    if hit and not force and time.time() - hit[0] < 20:
+        return hit[1]
+    today, over = _desk_day()
+    rows = [r for r in PAPER.read() if r.get("result") is None]
+    syms = sorted({r["symbol"] for r in rows})
+    live = {} if DEMO else live_quotes(syms) if syms else {}
+    positions, perr = [], None
+    if not DEMO:
+        try:
+            data, perr = positions_data()
+            positions = (data or {}).get("positions", [])
+        except Exception as e:  # noqa: BLE001
+            perr = friendly_error(e)
+    real = mg.match_real(rows, positions)
+    states = []
+    for r in rows:
+        bars = _desk_bars(r["symbol"], today, over) or []
+        after = [b for b in bars if b["date"] > r["day"]]
+        px = live.get(r["symbol"])
+        if DEMO and bars:
+            px = bars[-1]["close"]
+        states.append(mg.trade_state(r, after, px, real.get(r["id"])))
+    order = {"stop": 0, "t3": 1, "t2": 2, "t1": 3, "time": 4, "near stop": 5, "no quote": 6, "holding": 7, "closed": 8}
+    states.sort(key=lambda x: (order.get(x["status"], 9), x["symbol"]))
+    out = {"trades": states, "other": mg.unmatched_positions(positions, real, rows), "positionsError": perr,
+           "updated": datetime.now().strftime("%H:%M:%S"), "demo": DEMO}
+    _manage_cache["m"] = (time.time(), out)
+    return out
+
+
+def desk_alert_tick():
+    """Raise alerts for new trades, entry zones and open-trade actions (runs every minute in market hours,
+    also when no page is open)."""
+    day = today_et()
+    m = desk_manage(force=True)
+    res = DESK.get("result") or {}
+    picks = res.get("picks") or []
+    live = {} if DEMO else live_quotes([p["symbol"] for p in picks]) if picks else {}
+    return mg.desk_alerts(ALERTS, day, picks, m["trades"], live)
+
+
+def datacheck_run():
+    if DATACHECK["running"] or DEMO:
+        return
+    DATACHECK["running"] = True
+    try:
+        r = selfcheck_run()
+        DATACHECK.update({"day": today_et(), "result": r})
+        lvl = {"ok": "good", "warn": "warn", "bad": "bad"}[r["level"]]
+        ALERTS.raise_(today_et(), "datacheck|" + r["time"], "Live-data check: " + r["summary"],
+                      "New desk picks are paused until it passes." if r["level"] == "bad" else "Data looks right.", lvl)
+        if r["level"] == "bad":
+            DESK["last"] = None         # re-run the desk so the pause shows
+    except Exception as e:  # noqa: BLE001
+        DATACHECK.update({"day": today_et(), "result": {"level": "bad", "summary": "check failed: " + friendly_error(e)[:120],
+                                                         "time": datetime.now().strftime("%Y-%m-%d %H:%M"), "checks": []}})
+    finally:
+        DATACHECK["running"] = False
+
+
+def eod_html(day=None) -> str:
+    day = day or today_et()
+    rows = PAPER.read()
+    fills = list(JOURNAL.fills().values()) if not DEMO else []
+    states = desk_manage()["trades"]
+    return mg.eod_report(day, DESK, states, PAPER.summary(), [a for a in ALERTS.today()], mg.analytics(rows, fills))
+
+
+def eod_save():
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    day = today_et()
+    p = REPORT_DIR / f"desk_{day}.html"
+    p.write_text(eod_html(day), encoding="utf-8")
+    ALERTS.raise_(day, "eod|" + day, "End-of-day report saved", f"history/reports/{p.name}", "info")
+    return p
+
+
+class DeskJobs(threading.Thread):
+    """9:45 ET data check, alerts every minute in market hours, end-of-day report at 16:15 ET."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.last_alert = 0.0
+        self.eod_day = None
+
+    def run(self):
+        time.sleep(20)
+        while True:
+            try:
+                self.tick(et_now())
+            except Exception as e:  # noqa: BLE001
+                print("[desk jobs]", type(e).__name__, e)
+            time.sleep(30)
+
+    def tick(self, now):
+        if DEMO:
+            return
+        phase = session_phase()[0]
+        hm = (now.hour, now.minute)
+        day = now.date().isoformat()
+        if phase in ("open", "mid", "last") and hm >= DATACHECK_AT and DATACHECK["day"] != day:
+            datacheck_run()
+        if phase in ("open", "mid", "last") and time.time() - self.last_alert >= 60:
+            self.last_alert = time.time()
+            desk_alert_tick()
+        if hm >= EOD_AT and session_over_today() and self.eod_day != day and not (REPORT_DIR / f"desk_{day}.html").exists():
+            self.eod_day = day
+            eod_save()
+
+
+@app.route("/api/desk/manage")
+def api_desk_manage():
+    return jsonify(desk_manage(force=request.args.get("refresh") == "1"))
+
+
+@app.route("/api/desk/alerts")
+def api_desk_alerts():
+    try:
+        since = float(request.args.get("since", 0))
+    except ValueError:
+        return jsonify({"error": "bad since"}), 400
+    return jsonify({"alerts": ALERTS.since(since), "now": time.time()})
+
+
+@app.route("/api/desk/datacheck", methods=["GET", "POST"])
+def api_desk_datacheck():
+    if request.method == "POST":
+        if DEMO:
+            return jsonify({"error": "The live-data check needs live data (start.bat), not the demo."}), 400
+        threading.Thread(target=datacheck_run, daemon=True).start()
+    return jsonify({"day": DATACHECK["day"], "running": DATACHECK["running"], "result": DATACHECK["result"], "at": "09:45 ET"})
+
+
+@app.route("/api/desk/analytics")
+def api_desk_analytics():
+    fills = []
+    if not DEMO:
+        try:
+            fills = list(JOURNAL.fills().values())
+        except Exception:  # noqa: BLE001
+            fills = []
+    return jsonify(mg.analytics(PAPER.read(), fills))
+
+
+@app.route("/api/desk/eod")
+def api_desk_eod():
+    day = request.args.get("day")
+    if day:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return jsonify({"error": "bad day"}), 400
+        p = REPORT_DIR / f"desk_{day}.html"
+        if not p.exists():
+            return jsonify({"error": "no report saved for that day"}), 404
+        return Response(p.read_text(encoding="utf-8"), mimetype="text/html")
+    return Response(eod_html(), mimetype="text/html")
+
+
+# ---- GEX backtest from the saved daily chain snapshots (your own options history)
+import gexbt  # noqa: E402
+GEXBT = {"result": None, "at": 0, "running": False, "error": None}
+
+
+def gexbt_run():
+    if GEXBT["running"]:
+        return
+    GEXBT["running"] = True
+    try:
+        syms = [s for s in tracked_symbols() if CHAINS.days(s)]
+        GEXBT["result"] = gexbt.report(CHAINS, syms, lambda s: demo_daily(s) if DEMO else daily_bars(s))
+        GEXBT["error"] = None
+    except Exception as e:  # noqa: BLE001
+        GEXBT["error"] = friendly_error(e)[:200]
+    finally:
+        GEXBT["at"] = time.time()
+        GEXBT["running"] = False
+
+
+@app.route("/api/gexbt")
+def api_gexbt():
+    if (time.time() - GEXBT["at"] > 6 * 3600 or request.args.get("refresh")) and not GEXBT["running"]:
+        threading.Thread(target=gexbt_run, daemon=True).start()
+    st = CHAINS.stats()
+    return jsonify({"running": GEXBT["running"], "error": GEXBT["error"], "result": GEXBT["result"], "snapshots": st,
+                    "minDays": gexbt.MIN_DAYS, "demo": DEMO})
+
+
+@app.route("/api/desk/paper.csv")
+def api_desk_paper_csv():
+    import csv as _csv
+    import io as _io
+    buf = _io.StringIO()
+    w = _csv.writer(buf)
+    w.writerow(["day", "symbol", "dir", "setup", "strike", "exp", "ask", "confidence", "stockR", "optionPnl", "optionR", "exits", "kind"])
+    for r in PAPER.read():
+        res = r.get("result") or {}
+        w.writerow([r["day"], r["symbol"], r["dir"], r["setup"], r["strike"], r["exp"], r["ask"], r["confidence"],
+                    res.get("stockR"), res.get("optionPnl"), res.get("optionR"),
+                    "; ".join(f"{x['how']} {x['price']} day {x['day']}" for x in res.get("exits", [])), r.get("kind", "pick")])
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=desk_paper_trades.csv"})
+
+
 # chain snapshots (your own options history), signal tracking, portfolio risk, health / backups / keep-awake
 import snapshots as snp  # noqa: E402
 import tracker as trk  # noqa: E402
@@ -3300,7 +3976,7 @@ def run_backup_job():
 
 # ---------------------------------------------------------------- background jobs
 class OpsJobs(threading.Thread):
-    """Every 30 s: keep-awake during market hours; after the close: chain snapshots, then the backup; every
+    """Every 30 s: keep-awake during market hours (all the time with phone access); after the close: chain snapshots, then the backup; every
     30 min: score finished signals."""
 
     def __init__(self):
@@ -3308,8 +3984,11 @@ class OpsJobs(threading.Thread):
         self.last_resolve = 0.0
 
     def want_awake(self):
-        if DEMO or not app_cfg().get("keep_awake", True):
+        ka = app_cfg().get("keep_awake", True)
+        if DEMO or not ka:
             return False
+        if PHONE.enabled and ka != "market":
+            return True      # phone access: stay reachable all day and night (the screen may still turn off)
         phase = session_phase()[0]
         if phase in ("open", "mid", "last"):
             return True
@@ -3344,6 +4023,84 @@ class OpsJobs(threading.Thread):
 
 
 ops_jobs = None
+
+
+# ---------------------------------------------------------------- live-data self-check
+import selfcheck as sck  # noqa: E402
+
+
+@app.route("/api/selfcheck", methods=["POST"])
+def api_selfcheck():
+    """Pull real data for a few symbols and check every field the math relies on (Health panel button)."""
+    if DEMO:
+        return jsonify({"demo": True, "summary": "Run this with live data (start.bat), not the demo.", "level": "warn", "checks": [], "text": ""})
+    return jsonify(selfcheck_run())
+
+
+def selfcheck_run() -> dict:
+    phase, _, today = session_phase()
+    live = phase in ("open", "mid", "last")
+    checks = []
+    ls = login_status()
+    eh = ls.get("expiresInHours")
+    checks.append({"symbol": "", "name": "Schwab login", "level": "ok" if eh is None or eh > 24 else "warn" if eh > 0 else "bad",
+                   "text": "age unknown" if eh is None else f"valid for {eh:.0f} more hours"})
+    stocks = [x for x in (ops.read_json(SCAN_SYMS_PATH, []) or []) if x not in CORE_SYMBOLS and x not in INDEX_LIKE][:3] or ["AAPL", "NVDA"]
+    syms = CORE_SYMBOLS + stocks
+    try:
+        sessions = session_days()
+        last_sess = ops.last_trading_day(sessions, today, session_over_today())
+    except Exception as e:  # noqa: BLE001
+        sessions, last_sess = [], None
+        checks.append({"symbol": "SPY", "name": "Daily bars", "level": "bad", "text": friendly_error(e)[:150]})
+    px_of = {}
+    _scan_ctx.on = True
+    try:
+        for sym in syms:
+            last_close = None
+            try:
+                bars = daily_bars(sym)
+                done = [b for b in bars if datetime.fromtimestamp(b["time"], timezone.utc).date().isoformat() < today] or bars
+                last_close = done[-1]["close"] if done else None
+                if sym in ("SPY", "SPX") or sym == stocks[0]:
+                    checks.append(sck.bars_check(sym, bars, last_sess if last_sess != today else (done and datetime.fromtimestamp(done[-1]["time"], timezone.utc).date().isoformat()),
+                                                 index=sym in INDEX_LIKE))
+            except Exception as e:  # noqa: BLE001
+                checks.append({"symbol": sym, "name": "Daily bars", "level": "bad", "text": friendly_error(e)[:150]})
+            t0 = time.time()
+            try:
+                chain = _fetch_chain(sym, 35, 60)
+            except Exception as e:  # noqa: BLE001
+                checks.append({"symbol": sym, "name": "Option chain", "level": "bad", "text": friendly_error(e)[:200]})
+                continue
+            px_of[sym] = chain.get("underlyingPrice")
+            checks += sck.chain_checks(sym, chain, live, last_close, (time.time() - t0) * 1000)
+        try:
+            if ("SPY", "5m", False) in _candle_cache:
+                _candle_cache.pop(("SPY", "5m", False), None)
+            bars5, _ = get_candles("SPY", "5m")
+            checks.append(sck.candles_check("SPY", [b for b in bars5 if not b.get("ext")], live))
+        except Exception as e:  # noqa: BLE001
+            checks.append({"symbol": "SPY", "name": "5-min bars", "level": "bad", "text": friendly_error(e)[:150]})
+        try:
+            _fund_cache.clear()
+            fund = fundamentals(stocks[:2])
+            for x in stocks[:2]:
+                checks.append(sck.caps_check(x, fund.get(x), px_of.get(x) or 0, spx.market_caps))
+        except Exception as e:  # noqa: BLE001
+            checks.append({"symbol": "", "name": "Market cap", "level": "warn", "text": friendly_error(e)[:150]})
+    finally:
+        _scan_ctx.on = False
+    if streamer is not None:
+        stt = getattr(streamer, "status", "?")
+        checks.append({"symbol": "", "name": "Live stream", "level": "ok" if stt in ("live", "connected", "ok") or not live else "warn",
+                       "text": f"status: {stt}"})
+    summary, level = sck.summarize(checks)
+    res = {"checks": checks, "summary": summary, "level": level, "phase": phase,
+           "time": datetime.now().strftime("%Y-%m-%d %H:%M"), "symbols": syms}
+    res["text"] = sck.report_text(res)
+    ops_save(selfcheck={"time": int(time.time()), "summary": summary, "level": level})
+    return res
 
 
 def port_busy(port) -> bool:
@@ -3389,6 +4146,7 @@ def main():
             sys.exit("config.json not found. Copy config.example.json to config.json "
                      "and put your Schwab app key and secret in it (see README).")
         client = make_client_background() if BACKGROUND else make_client()
+        client = tg.harden(client, TOKEN_PATH)   # token renewals one at a time (see tokenguard.py)
         cfg = json.loads(CONFIG_PATH.read_text())
         global FLOW_PER_SIDE, FLOW_EXPS
         FLOW_PER_SIDE = int(cfg.get("flow_strikes_each_side", FLOW_PER_SIDE))
@@ -3403,6 +4161,7 @@ def main():
     opp_scanner.start()
     ops_jobs = OpsJobs()
     ops_jobs.start()
+    DeskJobs().start()
     print(f"GEX dashboard running at {url}" + ("  (background)" if BACKGROUND else "  (Ctrl+C to stop)"))
     if PHONE.enabled:
         print(PHONE.banner())
@@ -3410,6 +4169,18 @@ def main():
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     app.run(host="0.0.0.0" if PHONE.enabled else "127.0.0.1", port=args.port, debug=False, threaded=True)
 
+
+try:   # the Stocks desk: its own routes and files; reads the options side, never changes it. If it fails, options still run.
+    import stocks_api  # noqa: E402
+    stocks_api.install(sys.modules[__name__])
+except Exception as _e:  # noqa: BLE001
+    print("[stocks] Stocks desk not loaded:", type(_e).__name__, _e)
+
+try:   # the Dealer positioning desk: its own routes and files; reads the options side. If it fails, options still run.
+    import positioning_api  # noqa: E402
+    positioning_api.install(sys.modules[__name__])
+except Exception as _e:  # noqa: BLE001
+    print("[dealer] Dealer positioning desk not loaded:", type(_e).__name__, _e)
 
 if __name__ == "__main__":
     main()

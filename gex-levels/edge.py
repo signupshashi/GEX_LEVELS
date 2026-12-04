@@ -18,6 +18,8 @@ time, keeping each contract's implied volatility from the signal. Commissions ar
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+
 import json
 import math
 import re
@@ -26,6 +28,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import evidence as ev
 import plan as pl
 
 try:
@@ -34,10 +37,9 @@ try:
 except Exception:  # noqa: BLE001
     ET = None
 
-MIN_N = 20          # signals needed before a verdict
+MIN_N = ev.MIN_N     # signals needed before a verdict (the shared standard: evidence.py)
 MIN_N_OPT = 10      # option results needed before suggesting a structure
 HOLD_BARS = pl.HOLD_SECONDS // 300
-Z90 = 1.645
 YEAR = 365 * 86400
 VERSION = 1
 TYPES = ["Bounce|long", "Rejection|short", "Breakout|long", "Breakdown|short",
@@ -53,18 +55,19 @@ def et_dt(ts):
     return datetime.fromtimestamp(ts, ET) if ET else datetime.fromtimestamp(ts)
 
 
-# --------------------------------------------------------------------------- Black-Scholes (r = 0, like the rest of the app)
+# --------------------------------------------------------------------------- Black-Scholes (rates.RISK_FREE_RATE, like the rest of the app)
 def ncdf(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def bs(S, K, t, iv, call):
+def bs(S, K, t, iv, call, r=RISK_FREE_RATE):
     if t <= 0 or not iv or iv <= 0 or S <= 0 or K <= 0:
         return max(0.0, S - K) if call else max(0.0, K - S)
     sd = iv * math.sqrt(t)
-    d1 = (math.log(S / K) + 0.5 * sd * sd) / sd
+    d1 = (math.log(S / K) + r * t + 0.5 * sd * sd) / sd
     d2 = d1 - sd
-    return S * ncdf(d1) - K * ncdf(d2) if call else K * ncdf(-d2) - S * ncdf(-d1)
+    disc = K * math.exp(-r * t)
+    return S * ncdf(d1) - disc * ncdf(d2) if call else disc * ncdf(-d2) - S * ncdf(-d1)
 
 
 # --------------------------------------------------------------------------- volatility
@@ -306,6 +309,9 @@ def pick_structures(sig, table, now_ts, today_close_ts):
     return out
 
 
+OPT_COMMISSION = 0.65   # $ per contract per side (Schwab's standard option commission)
+
+
 def value_structures(ss, S, ts):
     """Dollar result per 1 contract / 1 spread if closed at price S at time ts."""
     res = {}
@@ -320,14 +326,16 @@ def value_structures(ss, S, ts):
             value += lg["dir"] * (max(0.0, v - lg["hs"]) if lg["dir"] > 0 else v + lg["hs"])
         if st.get("width"):
             value = max(-st["width"], min(st["width"], value))
-        pnl = (value - entry) * 100
-        risk = st["risk"] * 100
+        fees = 2 * OPT_COMMISSION * len(st["legs"])          # open and close every leg
+        pnl = (value - entry) * 100 - fees
+        risk = st["risk"] * 100 + fees
         res[name] = {"pnl": round(pnl, 2), "risk": round(risk, 2), "pct": round(pnl / risk, 4) if risk > 0 else None}
     return res
 
 
 # --------------------------------------------------------------------------- statistics
-def stats(values):
+def stats(values, m=1):
+    """Summary of R values; lo/hi = the 95% range of the average, adjusted for m setups tracked (evidence.py)."""
     n = len(values)
     if not n:
         return {"n": 0}
@@ -342,21 +350,15 @@ def stats(values):
     if n >= 2:
         sd = math.sqrt(sum((x - mean) ** 2 for x in values) / (n - 1))
         se = sd / math.sqrt(n)
-        out["lo"], out["hi"], out["sd"] = round(mean - Z90 * se, 3), round(mean + Z90 * se, 3), round(sd, 3)
+        z = ev.z_for(m)
+        out["lo"], out["hi"], out["sd"] = round(mean - z * se, 3), round(mean + z * se, 3), round(sd, 3)
+        out["se"] = se
     return out
 
 
-def verdict(st, min_n=MIN_N):
-    n = st.get("n", 0)
-    if n < min_n:
-        return {"v": "data", "label": f"Not enough data ({n}/{min_n})"}
-    if st["lo"] > 0:
-        return {"v": "proven", "label": "Proven edge"}
-    if st["hi"] < 0:
-        return {"v": "losing", "label": "Losing"}
-    if st["exp"] > 0:
-        return {"v": "positive", "label": "Positive, not proven yet"}
-    return {"v": "negative", "label": "Negative so far"}
+def verdict(st, min_n=MIN_N, m=1):
+    """The shared verdict (evidence.py): proven needs 50+ signals and an adjusted 95% range above zero."""
+    return ev.verdict({"n": st.get("n", 0), "exp": st.get("exp"), "se": st.get("se")}, m=m, min_n=min_n)
 
 
 def group(sigs, key_fn):
@@ -372,14 +374,15 @@ def report(sigs):
     """Scorecard for resolved signals (each has R; some have option results)."""
     sigs = sorted([s for s in sigs if s.get("R") is not None], key=lambda s: s["time"])
     types = []
+    m = len(TYPES)                        # setups tracked side by side: the "proven" bar adjusts for this
     for t in TYPES:
         ss = [s for s in sigs if s["type"] == t]
-        st = stats([s["R"] for s in ss])
-        row = {"type": t, "name": TYPE_NAMES[t], **st, **verdict(st)}
+        st = stats([s["R"] for s in ss], m)
+        row = {"type": t, "name": TYPE_NAMES[t], **st, **verdict(st, m=m)}
         if st["n"]:
             rec = [s["R"] for s in ss[-20:]]
             row["recent"] = round(sum(rec) / len(rec), 3)
-            row["fading"] = row["v"] == "proven" and st["n"] >= 40 and row["recent"] < 0
+            row["fading"] = row["v"] == "proven" and row["recent"] < 0
             row["target"] = round(sum(1 for s in ss if s["result"] == "target") / st["n"], 3)
             row["stopped"] = round(sum(1 for s in ss if s["result"] == "stopped") / st["n"], 3)
         br = {}
@@ -388,16 +391,17 @@ def report(sigs):
                          ("Time of day", lambda s: s.get("tod")),
                          ("Options", lambda s: {"rich": "Options rich", "fair": "Options fair", "cheap": "Options cheap"}.get(s.get("vol")))):
             gg = group(ss, fn)
-            br[name] = [{"k": k, **(lambda st_: {**st_, **verdict(st_)})(stats([s["R"] for s in v]))}
+            mb = m * max(1, len(gg))      # every slice is another comparison
+            br[name] = [{"k": k, **(lambda st_: {**st_, **verdict(st_, m=mb)})(stats([s["R"] for s in v], mb))}
                         for k, v in sorted(gg.items())]
         row["breakdown"] = br
         opts = {}
         for sn in ("long", "debit", "credit"):
             vals = [s["options"][sn] for s in ss if (s.get("options") or {}).get(sn)]
             if vals:
-                st_ = stats([v["pct"] for v in vals])
+                st_ = stats([v["pct"] for v in vals], m * 3)
                 opts[sn] = {**st_, "avgPnl": round(sum(v["pnl"] for v in vals) / len(vals), 2),
-                            "avgRisk": round(sum(v["risk"] for v in vals) / len(vals), 2), **verdict(st_, MIN_N_OPT)}
+                            "avgRisk": round(sum(v["risk"] for v in vals) / len(vals), 2), **verdict(st_, MIN_N_OPT, m * 3)}
         row["options"] = opts
         good = [(sn, o) for sn, o in opts.items() if o["n"] >= MIN_N_OPT and o["exp"] > 0]
         row["bestStructure"] = max(good, key=lambda x: x[1]["exp"])[0] if good else None

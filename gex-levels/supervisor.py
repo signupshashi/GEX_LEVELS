@@ -85,7 +85,11 @@ def run(port=8050, extra=(), max_restarts=None, check_every=CHECK_EVERY, grace=G
         save_state(st)
         bad_checks, reason = 0, None
         while True:
-            sleep(check_every)
+            waited = 0.0
+            while waited < check_every and proc.poll() is None:   # notice a stop/crash within a second
+                step = min(1.0, check_every - waited)
+                sleep(step)
+                waited += step
             code = proc.poll()
             if code is not None:
                 reason = f"stopped (exit code {code})"
@@ -124,9 +128,12 @@ def run(port=8050, extra=(), max_restarts=None, check_every=CHECK_EVERY, grace=G
         sleep(wait)
 
 
+def parse_args(args):
+    """supervisor.py [--port N] [--phone]  ->  (port, extra arguments for the dashboard)"""
+    port = int(args[args.index("--port") + 1]) if "--port" in args else 8050
+    return port, [a for a in args if a == "--phone"]      # phone access in the background too
+
+
 if __name__ == "__main__":
-    port = 8050
-    args = sys.argv[1:]
-    if "--port" in args:
-        port = int(args[args.index("--port") + 1])
-    run(port)
+    port, extra = parse_args(sys.argv[1:])
+    run(port, extra=extra)

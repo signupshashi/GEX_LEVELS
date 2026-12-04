@@ -6,5 +6,11 @@
   "flow_expirations": 3,
   "flow_strikes_each_side": 16,
   "keep_awake": true,
-  "backup_dir": ""
+  "backup_dir": "",
+  "dealer_symbols": [
+    "SPY",
+    "QQQ"
+  ],
+  "dealer_participation": 1.0,
+  "dealer_record": true
 }

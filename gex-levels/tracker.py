@@ -18,6 +18,8 @@ Outcomes (filled in once the needed session has closed):
 """
 from __future__ import annotations
 
+from rates import RISK_FREE_RATE  # noqa: E402
+
 import csv
 import io
 import json
@@ -131,7 +133,7 @@ def _ncdf(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def bs_price(s, k, t, iv, call, r=0.04):
+def bs_price(s, k, t, iv, call, r=RISK_FREE_RATE):
     if t <= 0 or iv <= 0:
         return max(0.0, s - k) if call else max(0.0, k - s)
     d1 = (math.log(s / k) + (r + iv * iv / 2) * t) / (iv * math.sqrt(t))
